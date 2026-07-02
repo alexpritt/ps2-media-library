@@ -3642,6 +3642,69 @@ a,
   gap: 10px;
 }
 
+.admin-title-autocomplete {
+  position: relative;
+}
+
+.admin-title-suggestions {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 20;
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  max-height: 240px;
+  overflow-y: auto;
+  background: rgba(20, 30, 45, 0.97);
+  border: 1px solid rgba(120, 160, 220, 0.35);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+
+.admin-title-suggestion {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(220, 235, 255, 0.95);
+  font-size: 0.9rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.admin-title-suggestion:hover,
+.admin-title-suggestion:focus {
+  background: rgba(90, 140, 220, 0.25);
+}
+
+.admin-title-suggestion--status {
+  color: rgba(200, 210, 230, 0.7);
+  cursor: default;
+}
+
+.admin-title-suggestion--status:hover {
+  background: transparent;
+}
+
+.admin-title-suggestion-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.admin-title-suggestion-platform {
+  flex-shrink: 0;
+  color: rgba(200, 210, 230, 0.7);
+  font-size: 0.8rem;
+}
+
 .file-input-group--logo {
   grid-template-columns: 1fr;
   gap: 8px;

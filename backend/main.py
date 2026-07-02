@@ -867,6 +867,11 @@ class LaunchboxGameArtOptionsRequest(SQLModel):
     art_type: str
 
 
+class LaunchboxSearchRequest(SQLModel):
+    title: str
+    platform: Optional[str] = None
+
+
 class DeezerMusicDataRequest(SQLModel):
     title: str
     artist: str
@@ -2860,6 +2865,41 @@ def launchbox_disc_section_titles(platform: Optional[str]) -> List[str]:
     return ["Disc"]
 
 
+def score_launchbox_candidate(candidate: dict, title: str, platform: str) -> int:
+    """Score how well a LaunchBox search candidate matches the given title/platform."""
+    target_title = normalize_launchbox_key(title)
+    target_title_loose = normalize_title_for_match(title)
+    target_tokens = set(title_tokens(title))
+    target_platform = normalize_launchbox_key(platform)
+
+    candidate_title = normalize_launchbox_key(candidate["title"])
+    candidate_title_loose = normalize_title_for_match(candidate["title"])
+    candidate_tokens = set(title_tokens(candidate["title"]))
+    candidate_platform = normalize_launchbox_key(candidate["platform"])
+    candidate_score = 0
+
+    if candidate_title and candidate_title == target_title:
+        candidate_score += 140
+    elif candidate_title and target_title and (target_title in candidate_title or candidate_title in target_title):
+        candidate_score += 90
+
+    if target_tokens and candidate_tokens:
+        overlap = len(target_tokens.intersection(candidate_tokens))
+        union = len(target_tokens.union(candidate_tokens))
+        if union:
+            candidate_score += int((overlap / union) * 80)
+
+    if target_title_loose and candidate_title_loose:
+        similarity = SequenceMatcher(None, target_title_loose, candidate_title_loose).ratio()
+        candidate_score += int(similarity * 50)
+
+    if target_platform and candidate_platform and (target_platform in candidate_platform or candidate_platform in target_platform):
+        candidate_score += 35
+    if candidate["title"].strip().lower() == title.strip().lower():
+        candidate_score += 10
+    return candidate_score
+
+
 def choose_launchbox_candidate(candidates: list, title: str, platform: str) -> dict:
     """Select the best matching candidate from LaunchBox search results.
 
@@ -2867,38 +2907,11 @@ def choose_launchbox_candidate(candidates: list, title: str, platform: str) -> d
     Raises HTTPException 409 if multiple candidates are too close to disambiguate.
     Returns the best matching candidate dict.
     """
-    target_title = normalize_launchbox_key(title)
     target_title_loose = normalize_title_for_match(title)
-    target_tokens = set(title_tokens(title))
     target_platform = normalize_launchbox_key(platform)
 
     def score(candidate: dict) -> int:
-        candidate_title = normalize_launchbox_key(candidate["title"])
-        candidate_title_loose = normalize_title_for_match(candidate["title"])
-        candidate_tokens = set(title_tokens(candidate["title"]))
-        candidate_platform = normalize_launchbox_key(candidate["platform"])
-        candidate_score = 0
-
-        if candidate_title and candidate_title == target_title:
-            candidate_score += 140
-        elif candidate_title and target_title and (target_title in candidate_title or candidate_title in target_title):
-            candidate_score += 90
-
-        if target_tokens and candidate_tokens:
-            overlap = len(target_tokens.intersection(candidate_tokens))
-            union = len(target_tokens.union(candidate_tokens))
-            if union:
-                candidate_score += int((overlap / union) * 80)
-
-        if target_title_loose and candidate_title_loose:
-            similarity = SequenceMatcher(None, target_title_loose, candidate_title_loose).ratio()
-            candidate_score += int(similarity * 50)
-
-        if target_platform and candidate_platform and (target_platform in candidate_platform or candidate_platform in target_platform):
-            candidate_score += 35
-        if candidate["title"].strip().lower() == title.strip().lower():
-            candidate_score += 10
-        return candidate_score
+        return score_launchbox_candidate(candidate, title, platform)
 
     def is_exact_title_and_platform(candidate: dict) -> bool:
         candidate_title_loose = normalize_title_for_match(candidate.get("title", ""))
@@ -2939,7 +2952,11 @@ def choose_launchbox_candidate(candidates: list, title: str, platform: str) -> d
     return best_match
 
 
-def resolve_launchbox_game_detail(title: str, platform: str) -> Tuple[str, BeautifulSoup, str, str]:
+def search_launchbox_candidates(title: str) -> list:
+    """Search LaunchBox for candidate games matching the given title.
+
+    Returns a list of dicts with "title", "platform", and "href" keys.
+    """
     search_url = f"https://gamesdb.launchbox-app.com/games/results?search={quote(title.strip().lower())}"
     search_response = requests.get(search_url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
     search_response.raise_for_status()
@@ -2961,6 +2978,11 @@ def resolve_launchbox_game_detail(title: str, platform: str) -> Tuple[str, Beaut
             "platform": candidate_platform,
             "href": href,
         })
+    return candidates
+
+
+def resolve_launchbox_game_detail(title: str, platform: str) -> Tuple[str, BeautifulSoup, str, str]:
+    candidates = search_launchbox_candidates(title)
 
     if not candidates:
         raise HTTPException(status_code=404, detail=f'LaunchBox could not find "{title}".')
@@ -3612,6 +3634,39 @@ def get_filters() -> dict:
             "genres": genre_values,
             "years": sorted([year for year in years if year is not None]),
         }
+
+
+LAUNCHBOX_SEARCH_MAX_RESULTS = 15
+
+
+@app.post("/api/launchbox/search")
+def search_launchbox_games(payload: LaunchboxSearchRequest, authorization: Optional[str] = Header(default=None)) -> dict:
+    require_admin(authorization)
+    title = payload.title.strip()
+    platform = (payload.platform or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Game title is required.")
+
+    candidates = search_launchbox_candidates(title)
+    ranked = sorted(candidates, key=lambda candidate: score_launchbox_candidate(candidate, title, platform), reverse=True)
+
+    results = []
+    seen = set()
+    for candidate in ranked:
+        launchbox_url = urljoin("https://gamesdb.launchbox-app.com", candidate["href"])
+        dedupe_key = (candidate["title"], candidate["platform"])
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        results.append({
+            "title": candidate["title"],
+            "platform": candidate["platform"],
+            "launchbox_url": launchbox_url,
+        })
+        if len(results) >= LAUNCHBOX_SEARCH_MAX_RESULTS:
+            break
+
+    return {"results": results}
 
 
 @app.post("/api/launchbox/game-data")

@@ -5,7 +5,13 @@ import zipfile
 from bs4 import BeautifulSoup
 from fastapi import HTTPException
 
-from main import choose_launchbox_candidate, normalize_launchbox_detail_url, parse_launchbox_metadata_zip_entries, section_images_from_titles
+from main import (
+    choose_launchbox_candidate,
+    normalize_launchbox_detail_url,
+    parse_launchbox_metadata_zip_entries,
+    score_launchbox_candidate,
+    section_images_from_titles,
+)
 
 
 class LaunchboxCandidateSelectionTests(unittest.TestCase):
@@ -74,6 +80,24 @@ class LaunchboxCandidateSelectionTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as context:
             normalize_launchbox_detail_url("https://gamesdb.launchbox-app.com/games/results?search=gran+turismo")
         self.assertEqual(context.exception.status_code, 400)
+
+    def test_score_launchbox_candidate_ranks_closer_matches_higher(self):
+        exact_match = {"title": "Gran Turismo 4", "platform": "PlayStation 2", "href": "/games/details/1"}
+        loose_match = {"title": "Gran Turismo 4 Prologue", "platform": "PlayStation 2", "href": "/games/details/2"}
+        unrelated = {"title": "Madden NFL 10", "platform": "PlayStation 2", "href": "/games/details/3"}
+
+        candidates = [loose_match, unrelated, exact_match]
+        ranked = sorted(
+            candidates,
+            key=lambda candidate: score_launchbox_candidate(candidate, "Gran Turismo 4", "PlayStation 2"),
+            reverse=True,
+        )
+
+        self.assertEqual(ranked[0]["href"], "/games/details/1")
+        self.assertGreater(
+            score_launchbox_candidate(exact_match, "Gran Turismo 4", "PlayStation 2"),
+            score_launchbox_candidate(unrelated, "Gran Turismo 4", "PlayStation 2"),
+        )
 
         def test_parse_launchbox_metadata_zip_entries_extracts_basic_fields(self):
                 xml_payload = """

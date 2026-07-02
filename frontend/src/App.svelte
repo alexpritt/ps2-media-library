@@ -352,6 +352,11 @@
   let launchboxFetchBusy = false;
   let launchboxFetchError = '';
   let launchboxManualUrl = '';
+  let launchboxTitleSuggestions: Array<{ title: string; platform: string; launchbox_url: string }> = [];
+  let launchboxTitleSuggestionsOpen = false;
+  let launchboxTitleSuggestionsBusy = false;
+  let launchboxTitleSuggestionsTimer: ReturnType<typeof setTimeout> | null = null;
+  let launchboxTitleSuggestionsRequestId = 0;
   let musicFetchBusy = false;
   let musicFetchError = '';
   let launchboxArtPickerOpen = false;
@@ -3625,6 +3630,82 @@
     }
   }
 
+  function closeLaunchboxTitleSuggestions() {
+    launchboxTitleSuggestionsOpen = false;
+    launchboxTitleSuggestions = [];
+  }
+
+  async function searchLaunchboxTitleSuggestions(query: string) {
+    launchboxTitleSuggestionsRequestId += 1;
+    const requestId = launchboxTitleSuggestionsRequestId;
+    launchboxTitleSuggestionsBusy = true;
+    try {
+      const platform = ((adminForm.platform ?? '').trim() || (selectedConsole ?? '').trim());
+      const response = await fetch(apiPath('/api/launchbox/search'), {
+        method: 'POST',
+        headers: mediaHeaders(),
+        body: JSON.stringify({ title: query, platform: platform || null }),
+      });
+      if (requestId !== launchboxTitleSuggestionsRequestId) return;
+      if (!response.ok) {
+        launchboxTitleSuggestions = [];
+        return;
+      }
+      const data = await response.json().catch(() => null);
+      launchboxTitleSuggestions = Array.isArray(data?.results) ? data.results : [];
+      launchboxTitleSuggestionsOpen = launchboxTitleSuggestions.length > 0;
+    } catch {
+      if (requestId === launchboxTitleSuggestionsRequestId) {
+        launchboxTitleSuggestions = [];
+      }
+    } finally {
+      if (requestId === launchboxTitleSuggestionsRequestId) {
+        launchboxTitleSuggestionsBusy = false;
+      }
+    }
+  }
+
+  const LAUNCHBOX_TITLE_MIN_QUERY_LENGTH = 2;
+  const LAUNCHBOX_TITLE_DEBOUNCE_MS = 350;
+  const LAUNCHBOX_TITLE_BLUR_CLOSE_DELAY_MS = 150;
+
+  function handleAdminTitleInput() {
+    if (launchboxTitleSuggestionsTimer) {
+      clearTimeout(launchboxTitleSuggestionsTimer);
+      launchboxTitleSuggestionsTimer = null;
+    }
+    const query = (adminForm.title ?? '').trim();
+    if (activeBulkUploadSection() !== 'games' || query.length < LAUNCHBOX_TITLE_MIN_QUERY_LENGTH) {
+      launchboxTitleSuggestionsRequestId += 1;
+      closeLaunchboxTitleSuggestions();
+      launchboxTitleSuggestionsBusy = false;
+      return;
+    }
+    launchboxTitleSuggestionsTimer = setTimeout(() => {
+      searchLaunchboxTitleSuggestions(query);
+    }, LAUNCHBOX_TITLE_DEBOUNCE_MS);
+  }
+
+  function handleAdminTitleFocus() {
+    const query = (adminForm.title ?? '').trim();
+    if (query.length >= LAUNCHBOX_TITLE_MIN_QUERY_LENGTH && launchboxTitleSuggestions.length > 0) {
+      launchboxTitleSuggestionsOpen = true;
+    }
+  }
+
+  function handleAdminTitleBlur() {
+    // Delay closing so a click on a suggestion registers before the dropdown unmounts.
+    setTimeout(() => {
+      launchboxTitleSuggestionsOpen = false;
+    }, LAUNCHBOX_TITLE_BLUR_CLOSE_DELAY_MS);
+  }
+
+  async function selectLaunchboxTitleSuggestion(suggestion: { title: string; platform: string; launchbox_url: string }) {
+    adminForm = { ...adminForm, title: suggestion.title };
+    closeLaunchboxTitleSuggestions();
+    await fetchLaunchBoxGameData(suggestion.launchbox_url);
+  }
+
   async function fetchLaunchBoxGameDataFromUrl() {
     const manualLaunchboxUrl = (launchboxManualUrl ?? '').trim();
     if (!manualLaunchboxUrl) {
@@ -6874,9 +6955,41 @@
                       </div>
                     </section>
                   {/if}
-                  <div class="form-field">
+                  <div class="form-field admin-title-autocomplete">
                     <label for="admin-item-title">Title</label>
-                    <input id="admin-item-title" type="text" bind:value={adminForm.title} placeholder="Title" required />
+                    <input
+                      id="admin-item-title"
+                      type="text"
+                      bind:value={adminForm.title}
+                      placeholder="Title"
+                      required
+                      autocomplete="off"
+                      on:input={handleAdminTitleInput}
+                      on:focus={handleAdminTitleFocus}
+                      on:blur={handleAdminTitleBlur}
+                    />
+                    {#if launchboxTitleSuggestionsOpen && (launchboxTitleSuggestions.length > 0 || launchboxTitleSuggestionsBusy)}
+                      <ul class="admin-title-suggestions">
+                        {#if launchboxTitleSuggestionsBusy}
+                          <li class="admin-title-suggestion admin-title-suggestion--status">Searching LaunchBox...</li>
+                        {:else}
+                          {#each launchboxTitleSuggestions as suggestion}
+                            <li>
+                              <button
+                                type="button"
+                                class="admin-title-suggestion"
+                                on:mousedown|preventDefault={() => selectLaunchboxTitleSuggestion(suggestion)}
+                              >
+                                <span class="admin-title-suggestion-title">{suggestion.title}</span>
+                                {#if suggestion.platform}
+                                  <span class="admin-title-suggestion-platform">{suggestion.platform}</span>
+                                {/if}
+                              </button>
+                            </li>
+                          {/each}
+                        {/if}
+                      </ul>
+                    {/if}
                   </div>
 
                   {#if wishlistAdminSection === 'games'}
@@ -7203,9 +7316,41 @@
                       </div>
                     </section>
                   {/if}
-                  <div class="form-field">
+                  <div class="form-field admin-title-autocomplete">
                     <label for="admin-item-title">Title</label>
-                    <input id="admin-item-title" type="text" bind:value={adminForm.title} placeholder="Title" required />
+                    <input
+                      id="admin-item-title"
+                      type="text"
+                      bind:value={adminForm.title}
+                      placeholder="Title"
+                      required
+                      autocomplete="off"
+                      on:input={handleAdminTitleInput}
+                      on:focus={handleAdminTitleFocus}
+                      on:blur={handleAdminTitleBlur}
+                    />
+                    {#if launchboxTitleSuggestionsOpen && (launchboxTitleSuggestions.length > 0 || launchboxTitleSuggestionsBusy)}
+                      <ul class="admin-title-suggestions">
+                        {#if launchboxTitleSuggestionsBusy}
+                          <li class="admin-title-suggestion admin-title-suggestion--status">Searching LaunchBox...</li>
+                        {:else}
+                          {#each launchboxTitleSuggestions as suggestion}
+                            <li>
+                              <button
+                                type="button"
+                                class="admin-title-suggestion"
+                                on:mousedown|preventDefault={() => selectLaunchboxTitleSuggestion(suggestion)}
+                              >
+                                <span class="admin-title-suggestion-title">{suggestion.title}</span>
+                                {#if suggestion.platform}
+                                  <span class="admin-title-suggestion-platform">{suggestion.platform}</span>
+                                {/if}
+                              </button>
+                            </li>
+                          {/each}
+                        {/if}
+                      </ul>
+                    {/if}
                   </div>
 
                   {#if libraryAdminTab === 'games'}
