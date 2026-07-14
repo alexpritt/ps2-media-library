@@ -1984,6 +1984,31 @@ def compute_sales_window_metrics(sales_rows: List[Tuple[datetime, float]]) -> di
     }
 
 
+# Edition keywords used to detect premium/special releases on PriceCharting.
+# When the query title does not contain any of these terms but a candidate does,
+# the candidate is penalised to prevent collector's-edition prices from being
+# returned for a base-game query (and vice versa).
+PRICECHARTING_EDITION_TERMS = [
+    "collector",          # "collector's edition", "collectors edition"
+    "special edition",
+    "limited edition",
+    "game of the year",
+    "goty",
+    "definitive edition",
+    "complete edition",
+    "steelbook",
+    "steelcase",          # user library uses "Steelcase"; PriceCharting may use "Steelbook" — both are kept
+    "anniversary edition",
+    "deluxe edition",
+    "premium edition",
+]
+
+
+def _title_has_edition_term(normalized_title: str) -> bool:
+    """Return True if *normalized_title* contains any premium-edition keyword."""
+    return any(term in normalized_title for term in PRICECHARTING_EDITION_TERMS)
+
+
 def score_pricecharting_candidate(candidate_title: str, candidate_platform: str, title: str, platform: str) -> int:
     score = 0
     score += score_mobygames_candidate(candidate_title, candidate_platform, title, platform)
@@ -1991,6 +2016,18 @@ def score_pricecharting_candidate(candidate_title: str, candidate_platform: str,
         score -= 18
     if "jp" in normalize_title_for_match(candidate_platform):
         score -= 12
+
+    # Penalise edition mismatches so that a collector's/special-edition listing
+    # is not chosen when the query is for the base game, and vice versa.
+    target_has_edition = _title_has_edition_term(normalize_title_for_match(title))
+    candidate_has_edition = _title_has_edition_term(normalize_title_for_match(candidate_title))
+    if candidate_has_edition and not target_has_edition:
+        # Candidate is a premium edition but the query is for the base game.
+        score -= 50
+    elif target_has_edition and not candidate_has_edition:
+        # Query is for a premium edition but the candidate is the base game.
+        score -= 30
+
     return score
 
 
