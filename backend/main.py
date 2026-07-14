@@ -850,6 +850,41 @@ class GameSystem(SQLModel, table=True):
     display_order: int = Field(default=0)
 
 
+class WishlistGame(SQLModel, table=True):
+    """Server-side storage for game/music wish list items.
+
+    Each row mirrors the shape of a ``WishlistMediaItem`` stored in the
+    browser's localStorage, allowing the wish list to be seeded, synced,
+    and shared across sessions without depending on a single client.
+    ``wishlist_id`` is the stable client-generated string key used as the
+    de-duplication identifier across sync operations.
+    """
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    wishlist_id: str = Field(unique=True, index=True)
+    title: str
+    category: str = "Games"
+    platform: Optional[str] = None
+    genre: Optional[str] = None
+    genres: Optional[str] = None
+    year_released: Optional[int] = None
+    release_date: Optional[str] = None
+    rating: Optional[str] = None
+    players: Optional[int] = None
+    cooperative: Optional[str] = None
+    artist: Optional[str] = None
+    publisher: Optional[str] = None
+    cover_image: Optional[str] = None
+    spine_image: Optional[str] = None
+    disc_image: Optional[str] = None
+    tags: Optional[str] = None
+    notes: Optional[str] = None
+    star_rating: Optional[int] = None
+    price_data_json: Optional[str] = None
+    price_last_fetched_at: Optional[str] = None
+    sort_order: int = Field(default=0)
+
+
 class AdminLoginRequest(SQLModel):
     password: str
 
@@ -1984,6 +2019,31 @@ def compute_sales_window_metrics(sales_rows: List[Tuple[datetime, float]]) -> di
     }
 
 
+# Edition keywords used to detect premium/special releases on PriceCharting.
+# When the query title does not contain any of these terms but a candidate does,
+# the candidate is penalised to prevent collector's-edition prices from being
+# returned for a base-game query (and vice versa).
+PRICECHARTING_EDITION_TERMS = [
+    "collector",          # "collector's edition", "collectors edition"
+    "special edition",
+    "limited edition",
+    "game of the year",
+    "goty",
+    "definitive edition",
+    "complete edition",
+    "steelbook",
+    "steelcase",          # user library uses "Steelcase"; PriceCharting may use "Steelbook" — both are kept
+    "anniversary edition",
+    "deluxe edition",
+    "premium edition",
+]
+
+
+def _title_has_edition_term(normalized_title: str) -> bool:
+    """Return True if *normalized_title* contains any premium-edition keyword."""
+    return any(term in normalized_title for term in PRICECHARTING_EDITION_TERMS)
+
+
 def score_pricecharting_candidate(candidate_title: str, candidate_platform: str, title: str, platform: str) -> int:
     score = 0
     score += score_mobygames_candidate(candidate_title, candidate_platform, title, platform)
@@ -1991,6 +2051,18 @@ def score_pricecharting_candidate(candidate_title: str, candidate_platform: str,
         score -= 18
     if "jp" in normalize_title_for_match(candidate_platform):
         score -= 12
+
+    # Penalise edition mismatches so that a collector's/special-edition listing
+    # is not chosen when the query is for the base game, and vice versa.
+    target_has_edition = _title_has_edition_term(normalize_title_for_match(title))
+    candidate_has_edition = _title_has_edition_term(normalize_title_for_match(candidate_title))
+    if candidate_has_edition and not target_has_edition:
+        # Candidate is a premium edition but the query is for the base game.
+        score -= 50
+    elif target_has_edition and not candidate_has_edition:
+        # Query is for a premium edition but the candidate is the base game.
+        score -= 30
+
     return score
 
 
@@ -4143,6 +4215,152 @@ def bulk_upload_music(payload: BulkMusicRequest, authorization: Optional[str] = 
             results.append({"line": line, "status": "success", "id": item.id, "title": item.title})
 
     return {"results": results}
+
+
+# ── WISHLIST MANAGEMENT ──
+
+def _wishlist_game_to_dict(wg: WishlistGame) -> dict:
+    return {
+        "wishlistId": wg.wishlist_id,
+        "wishlistKind": (wg.category or "Games").lower(),
+        "id": wg.id,
+        "title": wg.title,
+        "category": wg.category,
+        "platform": wg.platform,
+        "genre": wg.genre or "",
+        "genres": wg.genres,
+        "year_released": wg.year_released,
+        "release_date": wg.release_date,
+        "rating": wg.rating,
+        "players": wg.players,
+        "cooperative": wg.cooperative,
+        "artist": wg.artist,
+        "publisher": wg.publisher,
+        "cover_image": wg.cover_image,
+        "spine_image": wg.spine_image,
+        "disc_image": wg.disc_image,
+        "tags": wg.tags,
+        "notes": wg.notes,
+        "star_rating": wg.star_rating,
+        "price_data_json": wg.price_data_json,
+        "price_last_fetched_at": wg.price_last_fetched_at,
+        "sortOrder": wg.sort_order,
+    }
+
+
+def _dict_to_wishlist_game(data: dict, existing: Optional[WishlistGame] = None) -> WishlistGame:
+    """Populate a WishlistGame from an incoming dict (upsert helper)."""
+    wg = existing or WishlistGame(wishlist_id=str(data.get("wishlistId") or data.get("wishlist_id", "")).strip())
+    wg.title = str(data.get("title") or "").strip() or wg.title
+    wg.category = str(data.get("category") or "Games")
+    wg.platform = data.get("platform")
+    wg.genre = data.get("genre")
+    wg.genres = data.get("genres")
+    yr = data.get("year_released")
+    wg.year_released = int(yr) if yr is not None else None
+    wg.release_date = data.get("release_date")
+    wg.rating = data.get("rating")
+    players = data.get("players")
+    wg.players = int(players) if players is not None else None
+    wg.cooperative = data.get("cooperative")
+    wg.artist = data.get("artist")
+    wg.publisher = data.get("publisher")
+    wg.cover_image = data.get("cover_image")
+    wg.spine_image = data.get("spine_image")
+    wg.disc_image = data.get("disc_image")
+    wg.tags = data.get("tags")
+    wg.notes = data.get("notes")
+    sr = data.get("star_rating")
+    wg.star_rating = int(sr) if sr is not None else None
+    wg.price_data_json = data.get("price_data_json")
+    wg.price_last_fetched_at = data.get("price_last_fetched_at")
+    so = data.get("sortOrder") or data.get("sort_order") or 0
+    wg.sort_order = int(so) if so is not None else 0
+    return wg
+
+
+@app.get("/api/wishlist/games")
+def get_wishlist_games(category: Optional[str] = None) -> List[dict]:
+    """Return all server-stored wish list items, sorted by sort_order."""
+    with Session(engine) as session:
+        query = select(WishlistGame).order_by(WishlistGame.sort_order, WishlistGame.id)
+        if category:
+            query = query.where(WishlistGame.category == category)
+        items = session.exec(query).all()
+        return [_wishlist_game_to_dict(wg) for wg in items]
+
+
+@app.put("/api/wishlist/games/sync")
+def sync_wishlist_games(
+    payload: List[dict],
+    authorization: Optional[str] = Header(default=None),
+) -> dict:
+    """Bulk-sync the wish list: upsert every item by wishlist_id and remove
+    any server rows whose wishlist_id is not present in the incoming list.
+    """
+    require_admin(authorization)
+    incoming_ids: set[str] = set()
+
+    with Session(engine) as session:
+        for order, data in enumerate(payload):
+            wishlist_id = str(data.get("wishlistId") or data.get("wishlist_id") or "").strip()
+            if not wishlist_id:
+                continue
+            data["sortOrder"] = order
+            incoming_ids.add(wishlist_id)
+            existing = session.exec(
+                select(WishlistGame).where(WishlistGame.wishlist_id == wishlist_id)
+            ).first()
+            wg = _dict_to_wishlist_game(data, existing)
+            session.add(wg)
+
+        # Remove rows that were deleted on the client
+        all_server = session.exec(select(WishlistGame)).all()
+        for row in all_server:
+            if row.wishlist_id not in incoming_ids:
+                session.delete(row)
+
+        session.commit()
+
+    return {"synced": len(incoming_ids)}
+
+
+@app.post("/api/wishlist/games/{wishlist_id}")
+def upsert_wishlist_game(
+    wishlist_id: str,
+    data: dict,
+    authorization: Optional[str] = Header(default=None),
+) -> dict:
+    """Create or update a single wish list item."""
+    require_admin(authorization)
+    with Session(engine) as session:
+        existing = session.exec(
+            select(WishlistGame).where(WishlistGame.wishlist_id == wishlist_id)
+        ).first()
+        data["wishlistId"] = wishlist_id
+        wg = _dict_to_wishlist_game(data, existing)
+        session.add(wg)
+        session.commit()
+        session.refresh(wg)
+        return _wishlist_game_to_dict(wg)
+
+
+@app.delete("/api/wishlist/games/{wishlist_id}")
+def delete_wishlist_game(
+    wishlist_id: str,
+    authorization: Optional[str] = Header(default=None),
+) -> dict:
+    """Delete a single wish list item by wishlist_id."""
+    require_admin(authorization)
+    with Session(engine) as session:
+        wg = session.exec(
+            select(WishlistGame).where(WishlistGame.wishlist_id == wishlist_id)
+        ).first()
+        if not wg:
+            raise HTTPException(status_code=404, detail="Wish list item not found")
+        session.delete(wg)
+        session.commit()
+    return {"success": True}
 
 
 # ── SYSTEM MANAGEMENT ──

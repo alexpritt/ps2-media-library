@@ -894,6 +894,7 @@
 
   function persistGameWishlist() {
     localStorage.setItem(GAME_WISHLIST_KEY, JSON.stringify(gameWishlist));
+    void syncGameWishlistToServer();
   }
 
   function persistMusicWishlist() {
@@ -904,6 +905,35 @@
     consoleWishlist = loadWishlistItems<WishlistSystemItem>(CONSOLE_WISHLIST_KEY, []);
     gameWishlist = loadWishlistItems<WishlistMediaItem>(GAME_WISHLIST_KEY, []);
     musicWishlist = loadWishlistItems<WishlistMediaItem>(MUSIC_WISHLIST_KEY, []);
+  }
+
+  async function loadGameWishlistFromServer(): Promise<void> {
+    try {
+      const res = await fetch('/api/wishlist/games');
+      if (!res.ok) return;
+      const serverItems: WishlistMediaItem[] = await res.json() as WishlistMediaItem[];
+      if (!Array.isArray(serverItems) || serverItems.length === 0) return;
+      // Merge: server items are authoritative; keep any local-only items not on server
+      const serverIds = new Set(serverItems.map((i) => i.wishlistId));
+      const localOnly = gameWishlist.filter((i) => !serverIds.has(i.wishlistId));
+      gameWishlist = [...serverItems, ...localOnly];
+      localStorage.setItem(GAME_WISHLIST_KEY, JSON.stringify(gameWishlist));
+    } catch {
+      // Network unavailable or API not yet deployed – silently keep localStorage state
+    }
+  }
+
+  async function syncGameWishlistToServer(): Promise<void> {
+    if (!adminToken) return;
+    try {
+      await fetch('/api/wishlist/games/sync', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + adminToken },
+        body: JSON.stringify(gameWishlist),
+      });
+    } catch {
+      // Fire-and-forget; failures are silently swallowed
+    }
   }
 
   function normalizeStarRating(value: unknown): number | null {
@@ -5191,6 +5221,7 @@
       loadWishlistsFromStorage();
       loadLocalStarRatingOverrides();
       await loadSystemsFromAPI();
+      await loadGameWishlistFromServer();
 
       await loadAllMedia();
       history.replaceState(currentHistoryState(), '');

@@ -8,7 +8,7 @@ import requests
 
 DEFAULT_BASE_URL = "https://ps2-media-library-api.fly.dev"
 DEFAULT_ORIGIN = "https://theavenoircollection.com"
-PS_FOCUS_PLATFORMS = ["PlayStation 3", "PlayStation 4"]
+FOCUS_PLATFORMS = ["PlayStation 2", "PlayStation 3", "PlayStation 4", "Xbox 360"]
 
 
 @dataclass
@@ -90,7 +90,7 @@ def run_smoke(base_url: str, origin: str, timeout: int, admin_password: Optional
         except requests.RequestException as exc:
             results.append(CheckResult("filters", False, str(exc)))
 
-        for platform in PS_FOCUS_PLATFORMS:
+        for platform in FOCUS_PLATFORMS:
             try:
                 games = get_json(
                     session,
