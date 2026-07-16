@@ -10,6 +10,21 @@ DEFAULT_BASE_URL = "https://ps2-media-library-api.fly.dev"
 DEFAULT_ORIGIN = "https://theavenoircollection.com"
 FOCUS_PLATFORMS = ["PlayStation 2", "PlayStation 3", "PlayStation 4", "Xbox 360"]
 
+# Expected minimum owned-game counts per platform after a full seed run.
+# These reflect the canonical library sizes in seed_game_library.py and are
+# intentionally set slightly below the exact count so that one missing game
+# does not immediately fail the smoke test (manual additions are allowed).
+EXPECTED_MIN_GAME_COUNTS: Dict[str, int] = {
+    "PlayStation 2": 60,
+    "PlayStation 3": 23,
+    "PlayStation 4": 34,
+    "Xbox 360": 15,
+}
+
+# Total wishlist items in seed_game_library.py: PS2=20, PS3=4, PS4=15, Xbox 360=1 (=40).
+# Set slightly below exact count to tolerate manual additions without failing.
+EXPECTED_MIN_WISHLIST_COUNT = 38
+
 
 @dataclass
 class CheckResult:
@@ -100,9 +115,19 @@ def run_smoke(base_url: str, origin: str, timeout: int, admin_password: Optional
                     params={"category": "Games", "platform": platform},
                 )
                 count = len(games) if isinstance(games, list) else 0
-                results.append(CheckResult(f"games-{platform}", isinstance(games, list) and count > 0, f"count={count}"))
+                min_count = EXPECTED_MIN_GAME_COUNTS.get(platform, 1)
+                ok = isinstance(games, list) and count >= min_count
+                results.append(CheckResult(f"games-{platform}", ok, f"count={count} (min={min_count})"))
             except requests.RequestException as exc:
                 results.append(CheckResult(f"games-{platform}", False, str(exc)))
+
+        try:
+            wishlist = get_json(session, base_url, "/api/wishlist/games", timeout=timeout)
+            wl_count = len(wishlist) if isinstance(wishlist, list) else 0
+            wl_ok = isinstance(wishlist, list) and wl_count >= EXPECTED_MIN_WISHLIST_COUNT
+            results.append(CheckResult("wishlist-games", wl_ok, f"count={wl_count} (min={EXPECTED_MIN_WISHLIST_COUNT})"))
+        except requests.RequestException as exc:
+            results.append(CheckResult("wishlist-games", False, str(exc)))
 
         try:
             music = get_json(session, base_url, "/api/media", timeout=timeout, params={"category": "Music"})

@@ -118,7 +118,7 @@ OWNED_GAMES: dict[str, list[str]] = {
         "Hitman: Absolution",
         "Infamous",
         "Journey",
-        "Metal Gear Solid HD Collection",
+        "Metal Gear Solid: HD Collection",
         "Metal Gear Solid 4: Guns of the Patriots",
         "Metal Gear Solid V: The Phantom Pain",
         "Prototype",
