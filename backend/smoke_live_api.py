@@ -22,7 +22,8 @@ EXPECTED_MIN_GAME_COUNTS: Dict[str, int] = {
 }
 
 # Total wishlist items in seed_game_library.py: PS2=20, PS3=4, PS4=15, Xbox 360=1 (=40).
-# Set slightly below exact count to tolerate manual additions without failing.
+# Set 2 below the exact total so one or two items manually removed on the
+# live site do not immediately fail the smoke test.
 EXPECTED_MIN_WISHLIST_COUNT = 38
 
 
