@@ -81,7 +81,7 @@ class DeezerMusicDataTests(unittest.TestCase):
         finally:
             main.admin_tokens.pop("unit-test-token", None)
 
-        fetch_mock.assert_called_once_with("Discovery", "Daft Punk")
+        fetch_mock.assert_called_once_with("Discovery", "Daft Punk", deezer_album_id=None)
         self.assertEqual(data["title"], "Discovery")
 
     def test_fetch_wishlist_price_data_returns_price_fields_for_music_item(self):

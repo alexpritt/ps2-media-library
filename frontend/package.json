@@ -6,13 +6,15 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build --outDir build",
-    "preview": "vite preview --port 4173"
+    "preview": "vite preview --port 4173",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "svelte": "^5.56.3",
     "svelte-preprocess": "^6.0.5"
   },
   "devDependencies": {
+    "@playwright/test": "^1.61.1",
     "@sveltejs/vite-plugin-svelte": "^7.1.2",
     "@tsconfig/svelte": "^4.0.0",
     "@types/node": "^20.0.0",

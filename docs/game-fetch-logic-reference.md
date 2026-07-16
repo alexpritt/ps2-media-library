@@ -1,6 +1,6 @@
 # Game Fetch Logic Reference (Agent Context)
 
-Last updated: 2026-06-27
+Last updated: 2026-07-01 (Phase 3: Fetch Accuracy & Candidate-Selection Overhaul)
 
 This document stores the canonical context provided by the user for game fetch behavior so future agents can quickly align with intended logic.
 
@@ -40,6 +40,35 @@ Apply the same non-fatal unavailable-resource logic to the art picker popups for
 - Spine art
 
 Also include scraped image options for the selected category from fallback resources alongside LaunchBox options.
+
+## Candidate-Selection Contract (Phase 3)
+
+When a fetch source finds multiple plausible matches, the backend raises `HTTPException(409)` instead of guessing, so the caller can disambiguate. This mirrors the existing LaunchBox `choose_launchbox_candidate` contract for two additional sources:
+
+- **Deezer (music):** `choose_deezer_candidate(candidates, artist, album)` — 404 if the best score is < 40 (no meaningful match); 409 if a second candidate scores >= 40 and the gap to the best is < 30, unless the best candidate is an exact artist+album match and the second is not.
+- **LaunchBox (games):** existing `choose_launchbox_candidate` contract unchanged (404 if `best_score < 55`; 409 if `second_score >= 55` and gap < 30, unless best is an exact title+platform match).
+
+### Picker endpoints (return ranked candidate lists, do not persist)
+
+- `POST /api/launchbox/search` — existing, now backed by reusable `rank_launchbox_search_results()`.
+- `POST /api/deezer/search` — new; body `{title, artist}` (title = album), returns `{results: [{title, artist, album_id, cover}]}`.
+- `POST /api/pricing/game-candidates` — new; body `{title, platform}`, returns ranked PriceCharting listings `{title, platform, product_url, average}`.
+- `POST /api/pricing/music-candidates` — new; body `{title, artist}`, returns ranked Discogs releases `{release_id, title, year, is_limited, thumb, url, lowest_price}`.
+
+### Explicit-selection endpoints (apply one specific candidate)
+
+- `POST /api/launchbox/game-data` with `launchbox_url` set — existing, unchanged; persists directly when `item_id` is also provided.
+- `POST /api/deezer/music-data` with `album_id` set — bypasses search/scoring and fetches that exact Deezer album.
+- `POST /api/pricing/game-data` with `product_url` set — applies that specific PriceCharting listing instead of auto-picking.
+- `POST /api/pricing/music-data` with `release_id` set — applies that specific Discogs release instead of the standard aggregation.
+- `POST /api/pricing/fetch/{item_id}` and `POST /api/pricing/fetch-wishlist` also accept optional `product_url`/`release_id` to persist an explicitly-chosen pricing candidate directly to an item.
+- `POST /api/fetch-tools/music/{item_id}` accepts an optional `album_id` to resolve a specific Deezer album for an existing item (used by the bulk-review "resolve" flow).
+
+### Bulk upload needs_review flow
+
+`POST /api/bulk/games` and `POST /api/bulk/music` no longer treat an ambiguous (409) match as a hard failure. Instead they create a minimal item (title/platform or title/artist only, no metadata/art) and return `{status: "needs_review", id, title, error, candidates}` for that line, where `candidates` is a short ranked list (limit 5) from `rank_launchbox_search_results` / `rank_deezer_search_results`. The admin UI displays these with a "resolve" action per candidate that applies the chosen match to the already-created item without needing to re-run the upload.
+
+Note: `fetch_discogs_price_data` (the existing top-12 aggregation into standard/limited buckets) was left completely unchanged. The new `search_discogs_release_candidates`/`fetch_discogs_release_price_data` functions are separate, parallel implementations built specifically for the picker/explicit-selection use case.
 
 ## TheCoverProject Spine-Cropping Feasibility (Analysis Only)
 

@@ -29,7 +29,7 @@ from bs4 import BeautifulSoup
 from sqlalchemy import text
 from sqlmodel import Field, Session, SQLModel, create_engine, select
 
-DATABASE_PATH = Path(__file__).parent / "media.db"
+DATABASE_PATH = Path(os.getenv("DATABASE_PATH", str(Path(__file__).parent / "media.db")))
 FRONTEND_BUILD_DIR = Path(__file__).parent.parent / "frontend" / "build"
 
 app = FastAPI(title="PS2 Media Library API")
@@ -835,6 +835,8 @@ class WishlistPriceFetchRequest(SQLModel):
     category: str
     platform: Optional[str] = None
     artist: Optional[str] = None
+    product_url: Optional[str] = None
+    release_id: Optional[int] = None
 
 
 class GameSystem(SQLModel, table=True):
@@ -910,16 +912,24 @@ class LaunchboxSearchRequest(SQLModel):
 class DeezerMusicDataRequest(SQLModel):
     title: str
     artist: str
+    album_id: Optional[int] = None
+
+
+class DeezerSearchRequest(SQLModel):
+    title: str
+    artist: Optional[str] = None
 
 
 class PriceChartingPriceDataRequest(SQLModel):
     title: str
     platform: str
+    product_url: Optional[str] = None
 
 
 class DiscogsPriceDataRequest(SQLModel):
     title: str
     artist: str
+    release_id: Optional[int] = None
 
 
 class DiscogsMusicArtOptionsRequest(SQLModel):
@@ -930,6 +940,7 @@ class DiscogsMusicArtOptionsRequest(SQLModel):
 class FetchToolItemRequest(SQLModel):
     mode: str = "all"  # art | details | all
     force: bool = False
+    album_id: Optional[int] = None  # explicit Deezer album selection for music fetch-tool resolution
 
 
 class BulkGamesRequest(SQLModel):
@@ -1775,13 +1786,13 @@ def process_fetch_tool_game_item(item: MediaItem, mode: str, force: bool) -> dic
     }
 
 
-def process_fetch_tool_music_item(item: MediaItem, mode: str, force: bool) -> dict:
+def process_fetch_tool_music_item(item: MediaItem, mode: str, force: bool, album_id: Optional[int] = None) -> dict:
     if item.category != "Music":
         raise HTTPException(status_code=400, detail="Item is not music")
     if not item.artist or not item.artist.strip():
         raise HTTPException(status_code=400, detail="Music item must have an artist")
 
-    fetched = fetch_music_album_data(item.title, item.artist)
+    fetched = fetch_music_album_data(item.title, item.artist, deezer_album_id=album_id)
     changed = False
 
     if mode in {"art", "all"}:
@@ -1835,17 +1846,94 @@ def score_music_match(item: dict, artist: str, album: str) -> int:
     return score
 
 
-def fetch_music_album_data(album: str, artist: str) -> dict:
-    """Fetch album metadata and cover art from Deezer API."""
+def search_deezer_albums(album: str, artist: str) -> List[dict]:
+    """Return the raw Deezer album search result list (up to 25 entries)."""
     url = f"https://api.deezer.com/search/album?q={quote(artist + ' ' + album)}&limit=25"
     response = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
     response.raise_for_status()
     items = response.json().get("data", [])
-    if not items:
+    return items if isinstance(items, list) else []
+
+
+def _deezer_candidate_is_exact(entry: dict, artist: str, album: str) -> bool:
+    def norm(s: str) -> str:
+        return re.sub(r"[^a-z0-9\s]", "", (s or "").lower()).strip()
+
+    entry_artist = entry.get("artist")
+    entry_artist_name = entry_artist.get("name", "") if isinstance(entry_artist, dict) else str(entry_artist or "")
+    return norm(entry_artist_name) == norm(artist) and norm(entry.get("title", "")) == norm(album)
+
+
+def choose_deezer_candidate(candidates: List[dict], artist: str, album: str) -> dict:
+    """Select the best matching Deezer album search result.
+
+    Mirrors `choose_launchbox_candidate`'s confidence/ambiguity contract, scaled to
+    `score_music_match`'s 0-200 range: raises 404 if no candidate is a meaningful
+    match, and 409 if the top two candidates are too close to disambiguate.
+    """
+    if not candidates:
         raise HTTPException(status_code=404, detail=f'Could not find "{album}" by {artist} on Deezer.')
 
-    ranked = sorted(items, key=lambda i: score_music_match(i, artist, album), reverse=True)
+    def score(entry: dict) -> int:
+        return score_music_match(entry, artist, album)
+
+    ranked = sorted(candidates, key=score, reverse=True)
     best = ranked[0]
+    best_score = score(best)
+
+    # 40 is the minimum meaningful score: a lone weak substring match tops out
+    # around 20-50, so requiring >=40 filters out unrelated results.
+    if best_score < 40:
+        raise HTTPException(status_code=404, detail=f'Could not find "{album}" by {artist} on Deezer.')
+
+    if len(ranked) > 1:
+        second = ranked[1]
+        second_score = score(second)
+        best_is_exact = _deezer_candidate_is_exact(best, artist, album)
+        second_is_exact = _deezer_candidate_is_exact(second, artist, album)
+
+        if best_is_exact and not second_is_exact:
+            return best
+
+        # A gap < 30 points between the top two candidates means neither stands out
+        # clearly enough to auto-select; surface a 409 so the caller can disambiguate.
+        if second_score >= 40 and (best_score - second_score) < 30:
+            raise HTTPException(
+                status_code=409,
+                detail=f'Found multiple close matches for "{album}" by {artist} on Deezer. Please be more specific.',
+            )
+
+    return best
+
+
+def rank_deezer_search_results(album: str, artist: str, limit: int = 12) -> List[dict]:
+    """Return a simplified, ranked candidate list for picker UIs."""
+    items = search_deezer_albums(album, artist)
+    ranked = sorted(items, key=lambda entry: score_music_match(entry, artist, album), reverse=True)
+    results = []
+    for entry in ranked[:limit]:
+        entry_artist = entry.get("artist")
+        artist_name = entry_artist.get("name", "") if isinstance(entry_artist, dict) else str(entry_artist or "")
+        results.append({
+            "title": entry.get("title", ""),
+            "artist": artist_name,
+            "album_id": entry.get("id"),
+            "cover": entry.get("cover_medium") or entry.get("cover_big") or entry.get("cover_xl") or "",
+        })
+    return results
+
+
+def fetch_music_album_data(album: str, artist: str, deezer_album_id: Optional[int] = None) -> dict:
+    """Fetch album metadata and cover art from Deezer API.
+
+    If `deezer_album_id` is provided, that exact album is used directly (bypassing
+    search/scoring) — used when the admin picks a specific candidate from a picker.
+    """
+    if deezer_album_id is not None:
+        best: dict = {"id": deezer_album_id}
+    else:
+        items = search_deezer_albums(album, artist)
+        best = choose_deezer_candidate(items, artist, album)
     album_details: dict = {}
     album_id = best.get("id")
     if album_id:
@@ -2073,12 +2161,13 @@ def pricecharting_slugify(value: str) -> str:
     return re.sub(r"-{2,}", "-", normalized)
 
 
-def find_pricecharting_product_match(title: str, platform: str) -> Optional[dict]:
+def find_pricecharting_product_candidates(title: str, platform: str, limit: int = 8) -> List[dict]:
+    """Return scored PriceCharting product candidates (score >= 50), best first."""
     search_url = "https://www.pricecharting.com/search-products"
     try:
         response = pricing_get(search_url, params={"type": "prices", "q": f"{title} {platform}"})
     except Exception:
-        return None
+        return []
 
     candidates: List[Tuple[int, dict]] = []
 
@@ -2108,20 +2197,21 @@ def find_pricecharting_product_match(title: str, platform: str) -> Optional[dict
                     continue
 
                 candidates.append((score, {
+                    "title": product_name,
+                    "platform": console_name,
                     "url": f"https://www.pricecharting.com/game/{console_slug}/{product_slug}",
                     "loose": parse_money(product.get("price1") or ""),
                     "complete": parse_money(product.get("price3") or ""),
                     "new": parse_money(product.get("price2") or ""),
                 }))
 
-    if not candidates:
-        return None
-
-    if not candidates:
-        return None
-
     candidates.sort(key=lambda entry: entry[0], reverse=True)
-    return candidates[0][1]
+    return [entry[1] for entry in candidates[:limit]]
+
+
+def find_pricecharting_product_match(title: str, platform: str) -> Optional[dict]:
+    candidates = find_pricecharting_product_candidates(title, platform, limit=1)
+    return candidates[0] if candidates else None
 
 
 def find_pricecharting_product_url(title: str, platform: str) -> Optional[str]:
@@ -2129,11 +2219,8 @@ def find_pricecharting_product_url(title: str, platform: str) -> Optional[str]:
     return match.get("url") if match else None
 
 
-def fetch_pricecharting_price_data(title: str, platform: str) -> Optional[dict]:
-    match = find_pricecharting_product_match(title, platform)
-    if not match:
-        return None
-
+def format_pricecharting_match(match: dict) -> dict:
+    """Format a single PriceCharting product match into the standard price_data shape."""
     loose_price = match.get("loose") if isinstance(match.get("loose"), (float, int)) else None
     cib_price = match.get("complete") if isinstance(match.get("complete"), (float, int)) else None
     new_price = match.get("new") if isinstance(match.get("new"), (float, int)) else None
@@ -2172,6 +2259,13 @@ def fetch_pricecharting_price_data(title: str, platform: str) -> Optional[dict]:
         "sold_range": sold_range,
         "sold_range_by_condition": sold_range_by_condition,
     }
+
+
+def fetch_pricecharting_price_data(title: str, platform: str) -> Optional[dict]:
+    match = find_pricecharting_product_match(title, platform)
+    if not match:
+        return None
+    return format_pricecharting_match(match)
 
 
 def score_discogs_release(result: dict, artist: str, album: str) -> int:
@@ -2233,6 +2327,98 @@ def discogs_release_url(result: dict) -> Optional[str]:
     if isinstance(release_id, int):
         return f"https://www.discogs.com/release/{release_id}"
     return None
+
+
+def search_discogs_release_candidates(album: str, artist: str, limit: int = 8) -> List[dict]:
+    """Return top-scored Discogs releases with per-release marketplace pricing for a picker UI."""
+    search_url = "https://api.discogs.com/database/search"
+    try:
+        response = pricing_get(
+            search_url,
+            params={"q": f"{album} {artist}", "type": "release", "format": "Vinyl", "per_page": 25, "page": 1},
+        )
+        payload = response.json() if response.content else {}
+    except Exception:
+        return []
+
+    results = payload.get("results") if isinstance(payload, dict) else []
+    if not isinstance(results, list) or not results:
+        return []
+
+    ranked = sorted(
+        [entry for entry in results if isinstance(entry, dict)],
+        key=lambda entry: score_discogs_release(entry, artist, album),
+        reverse=True,
+    )
+
+    candidates: List[dict] = []
+    for release in ranked[:limit]:
+        release_id = release.get("id")
+        if not isinstance(release_id, int):
+            continue
+        price_value = None
+        try:
+            stats_response = pricing_get(f"https://api.discogs.com/marketplace/stats/{release_id}")
+            stats_payload = stats_response.json() if stats_response.content else {}
+            lowest_price = ((stats_payload or {}).get("lowest_price") or {}).get("value")
+            if isinstance(lowest_price, (float, int)):
+                price_value = float(lowest_price)
+        except Exception:
+            price_value = None
+
+        candidates.append({
+            "release_id": release_id,
+            "title": release.get("title") or album,
+            "year": parse_optional_int(release.get("year")),
+            "is_limited": discogs_release_is_limited(release),
+            "thumb": release.get("thumb") or release.get("cover_image") or "",
+            "url": discogs_release_url(release),
+            "lowest_price": price_value,
+        })
+
+    return candidates
+
+
+def _format_discogs_single_release_price(price_value: float, is_limited: bool, link: Optional[str]) -> dict:
+    link_with_anchor = f"{link}#marketplace" if link else None
+    condition_key = "limited" if is_limited else "standard"
+    return {
+        "kind": "music",
+        "source": "discogs",
+        "source_url": link_with_anchor,
+        "average": {
+            "standard": {"value": price_value if not is_limited else None, "url": link_with_anchor if not is_limited else None},
+            "limited": {"value": price_value if is_limited else None, "url": link_with_anchor if is_limited else None},
+        },
+        "average_change_percent": None,
+        "sold_range": {"min": price_value, "max": price_value},
+        "sold_range_by_condition": {condition_key: {"min": price_value, "max": price_value}},
+    }
+
+
+def fetch_discogs_release_price_data(release_id: int) -> Optional[dict]:
+    """Fetch price data for one explicitly-chosen Discogs release (picker selection)."""
+    try:
+        release_response = pricing_get(f"https://api.discogs.com/releases/{release_id}")
+        release_payload = release_response.json() if release_response.content else {}
+    except Exception:
+        release_payload = {}
+
+    try:
+        stats_response = pricing_get(f"https://api.discogs.com/marketplace/stats/{release_id}")
+        stats_payload = stats_response.json() if stats_response.content else {}
+    except Exception:
+        return None
+
+    lowest_price = ((stats_payload or {}).get("lowest_price") or {}).get("value")
+    if not isinstance(lowest_price, (float, int)):
+        return None
+
+    price_value = float(lowest_price)
+    is_limited = discogs_release_is_limited(release_payload) if isinstance(release_payload, dict) else False
+    link = discogs_release_url(release_payload) if isinstance(release_payload, dict) else None
+    link = link or f"https://www.discogs.com/release/{release_id}"
+    return _format_discogs_single_release_price(price_value, is_limited, link)
 
 
 def fetch_discogs_price_data(album: str, artist: str) -> Optional[dict]:
@@ -3320,6 +3506,15 @@ def require_admin(authorization: Optional[str]) -> None:
         raise HTTPException(status_code=401, detail="Invalid admin token")
 
 
+def normalize_system_id_slug(value: str) -> str:
+    """Slugify a proposed system id (lowercase, non-alphanumeric runs -> '-').
+
+    Prevents punctuation-heavy names from breaking `/api/systems/{system_id}`
+    routes on update/delete/reorder.
+    """
+    return re.sub(r"[^a-z0-9]+", "-", (value or "").strip().lower()).strip("-")
+
+
 def ensure_systems() -> None:
     """Initialize default gaming systems if they don't exist."""
     default_systems = [
@@ -3711,14 +3906,8 @@ def get_filters() -> dict:
 LAUNCHBOX_SEARCH_MAX_RESULTS = 15
 
 
-@app.post("/api/launchbox/search")
-def search_launchbox_games(payload: LaunchboxSearchRequest, authorization: Optional[str] = Header(default=None)) -> dict:
-    require_admin(authorization)
-    title = payload.title.strip()
-    platform = (payload.platform or "").strip()
-    if not title:
-        raise HTTPException(status_code=400, detail="Game title is required.")
-
+def rank_launchbox_search_results(title: str, platform: str, limit: int = LAUNCHBOX_SEARCH_MAX_RESULTS) -> List[dict]:
+    """Return a ranked, deduplicated LaunchBox candidate list for picker UIs."""
     candidates = search_launchbox_candidates(title)
     ranked = sorted(candidates, key=lambda candidate: score_launchbox_candidate(candidate, title, platform), reverse=True)
 
@@ -3735,10 +3924,22 @@ def search_launchbox_games(payload: LaunchboxSearchRequest, authorization: Optio
             "platform": candidate["platform"],
             "launchbox_url": launchbox_url,
         })
-        if len(results) >= LAUNCHBOX_SEARCH_MAX_RESULTS:
+        if len(results) >= limit:
             break
 
-    return {"results": results}
+    return results
+
+
+@app.post("/api/launchbox/search")
+def search_launchbox_games(payload: LaunchboxSearchRequest, authorization: Optional[str] = Header(default=None)) -> dict:
+    require_admin(authorization)
+    title = payload.title.strip()
+    platform = (payload.platform or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Game title is required.")
+
+    return {"results": rank_launchbox_search_results(title, platform)}
+
 
 
 @app.post("/api/launchbox/game-data")
@@ -3824,8 +4025,15 @@ def refresh_game_data(item_id: int, authorization: Optional[str] = Header(defaul
 
 
 @app.api_route("/api/pricing/fetch/{item_id}", methods=["GET", "POST"], response_model=MediaItem)
-def fetch_item_price_data(item_id: int, authorization: Optional[str] = Header(default=None)) -> MediaItem:
+def fetch_item_price_data(
+    item_id: int,
+    payload: Optional[WishlistPriceFetchRequest] = Body(default=None),
+    authorization: Optional[str] = Header(default=None),
+) -> MediaItem:
     require_admin(authorization)
+    product_url = payload.product_url if payload else None
+    release_id = payload.release_id if payload else None
+
     with Session(engine) as session:
         item = session.get(MediaItem, item_id)
         if not item:
@@ -3834,7 +4042,18 @@ def fetch_item_price_data(item_id: int, authorization: Optional[str] = Header(de
             raise HTTPException(status_code=400, detail="Price data is only available for game and music items")
 
         try:
-            fetched = fetch_and_store_price_data_for_item(item, force=True)
+            if product_url and item.category == "Games" and item.platform:
+                candidates = find_pricecharting_product_candidates(item.title, item.platform)
+                match = next((candidate for candidate in candidates if candidate.get("url") == product_url), None)
+                fetched = format_pricecharting_match(match) if match else None
+                if fetched:
+                    apply_price_data_to_item(item, fetched)
+            elif release_id and item.category == "Music":
+                fetched = fetch_discogs_release_price_data(release_id)
+                if fetched:
+                    apply_price_data_to_item(item, fetched)
+            else:
+                fetched = fetch_and_store_price_data_for_item(item, force=True)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Could not fetch price data: {exc}") from exc
 
@@ -3870,7 +4089,14 @@ def fetch_wishlist_item_price_data(
 
     item = MediaItem(title=title, category=category, platform=platform, artist=artist, genre="")
     try:
-        fetched = fetch_price_data_for_item(item)
+        if request.product_url and category == "Games":
+            candidates = find_pricecharting_product_candidates(title, platform or "")
+            match = next((candidate for candidate in candidates if candidate.get("url") == request.product_url), None)
+            fetched = format_pricecharting_match(match) if match else None
+        elif request.release_id is not None and category == "Music":
+            fetched = fetch_discogs_release_price_data(request.release_id)
+        else:
+            fetched = fetch_price_data_for_item(item)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Could not fetch price data: {exc}") from exc
 
@@ -3879,6 +4105,38 @@ def fetch_wishlist_item_price_data(
 
     apply_price_data_to_item(item, fetched)
     return item
+
+
+@app.post("/api/pricing/game-candidates")
+def fetch_game_price_candidates(payload: PriceChartingPriceDataRequest, authorization: Optional[str] = Header(default=None)) -> dict:
+    """Return ranked PriceCharting product candidates so an admin can pick a specific listing."""
+    require_admin(authorization)
+    title = payload.title.strip()
+    platform = payload.platform.strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Game title is required.")
+    if not platform:
+        raise HTTPException(status_code=400, detail="Platform is required.")
+
+    try:
+        candidates = find_pricecharting_product_candidates(title, platform)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not search PriceCharting: {exc}") from exc
+
+    if not candidates:
+        raise HTTPException(status_code=404, detail=f'No PriceCharting listings found for "{title}" ({platform}).')
+
+    results = []
+    for match in candidates:
+        formatted = format_pricecharting_match(match)
+        results.append({
+            "title": match.get("title"),
+            "platform": match.get("platform"),
+            "product_url": match.get("url"),
+            "average": formatted["average"],
+        })
+
+    return {"results": results}
 
 
 @app.post("/api/pricing/game-data")
@@ -3892,7 +4150,12 @@ def fetch_game_price_data(payload: PriceChartingPriceDataRequest, authorization:
         raise HTTPException(status_code=400, detail="Platform is required.")
 
     try:
-        fetched = fetch_pricecharting_price_data(title, platform)
+        if payload.product_url:
+            candidates = find_pricecharting_product_candidates(title, platform)
+            match = next((candidate for candidate in candidates if candidate.get("url") == payload.product_url), None)
+            fetched = format_pricecharting_match(match) if match else None
+        else:
+            fetched = fetch_pricecharting_price_data(title, platform)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Could not fetch game price data: {exc}") from exc
 
@@ -3903,6 +4166,28 @@ def fetch_game_price_data(payload: PriceChartingPriceDataRequest, authorization:
     result["title"] = title
     result["platform"] = platform
     return result
+
+
+@app.post("/api/pricing/music-candidates")
+def fetch_music_price_candidates(payload: DiscogsPriceDataRequest, authorization: Optional[str] = Header(default=None)) -> dict:
+    """Return ranked Discogs release candidates so an admin can pick a specific pressing."""
+    require_admin(authorization)
+    title = payload.title.strip()
+    artist = payload.artist.strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Album title is required.")
+    if not artist:
+        raise HTTPException(status_code=400, detail="Artist is required.")
+
+    try:
+        candidates = search_discogs_release_candidates(title, artist)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not search Discogs: {exc}") from exc
+
+    if not candidates:
+        raise HTTPException(status_code=404, detail=f'No Discogs listings found for "{title}" by {artist}.')
+
+    return {"results": candidates}
 
 
 @app.post("/api/pricing/music-data")
@@ -3916,7 +4201,10 @@ def fetch_music_price_data(payload: DiscogsPriceDataRequest, authorization: Opti
         raise HTTPException(status_code=400, detail="Artist is required.")
 
     try:
-        fetched = fetch_discogs_price_data(title, artist)
+        if payload.release_id is not None:
+            fetched = fetch_discogs_release_price_data(payload.release_id)
+        else:
+            fetched = fetch_discogs_price_data(title, artist)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Could not fetch music price data: {exc}") from exc
 
@@ -3927,6 +4215,7 @@ def fetch_music_price_data(payload: DiscogsPriceDataRequest, authorization: Opti
     result["title"] = title
     result["artist"] = artist
     return result
+
 
 
 @app.post("/api/pricing/refresh-monthly")
@@ -3985,6 +4274,7 @@ def fetch_tools_music_item(
     if resolved_mode not in {"art", "details", "all"}:
         raise HTTPException(status_code=400, detail="Invalid mode. Use art, details, or all")
     resolved_force = payload.force if payload is not None else bool(force)
+    resolved_album_id = payload.album_id if payload is not None else None
 
     with Session(engine) as session:
         item = session.get(MediaItem, item_id)
@@ -3994,7 +4284,7 @@ def fetch_tools_music_item(
             raise HTTPException(status_code=400, detail="Fetch tool endpoint expects a music item")
 
         try:
-            result = process_fetch_tool_music_item(item, resolved_mode, bool(resolved_force))
+            result = process_fetch_tool_music_item(item, resolved_mode, bool(resolved_force), album_id=resolved_album_id)
         except HTTPException:
             raise
         except Exception as exc:
@@ -4088,6 +4378,23 @@ def fetch_music_art_options(payload: DiscogsMusicArtOptionsRequest, authorizatio
     }
 
 
+@app.post("/api/deezer/search")
+def search_deezer_albums_endpoint(payload: DeezerSearchRequest, authorization: Optional[str] = Header(default=None)) -> dict:
+    """Return ranked Deezer album candidates so an admin can pick a specific release."""
+    require_admin(authorization)
+    album = payload.title.strip()
+    artist = (payload.artist or "").strip()
+    if not album:
+        raise HTTPException(status_code=400, detail="Album title is required.")
+
+    try:
+        results = rank_deezer_search_results(album, artist)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not search Deezer: {exc}") from exc
+
+    return {"results": results}
+
+
 @app.post("/api/deezer/music-data")
 def fetch_music_data(payload: DeezerMusicDataRequest, authorization: Optional[str] = Header(default=None)) -> dict:
     require_admin(authorization)
@@ -4097,7 +4404,7 @@ def fetch_music_data(payload: DeezerMusicDataRequest, authorization: Optional[st
         raise HTTPException(status_code=400, detail="Album title and artist are required.")
 
     try:
-        return fetch_music_album_data(title, artist)
+        return fetch_music_album_data(title, artist, deezer_album_id=payload.album_id)
     except HTTPException:
         raise
     except Exception as exc:
@@ -4124,6 +4431,30 @@ def bulk_upload_games(payload: BulkGamesRequest, authorization: Optional[str] = 
         try:
             game_data = fetch_game_data_with_fallback(title_part, platform)
         except HTTPException as exc:
+            if exc.status_code == 409:
+                try:
+                    candidates = rank_launchbox_search_results(title_part, platform, limit=5)
+                except Exception:
+                    candidates = []
+                item = MediaItem(
+                    title=normalize_game_title(title_part),
+                    category="Games",
+                    platform=platform,
+                    genre="Action",
+                )
+                with Session(engine) as session:
+                    session.add(item)
+                    session.commit()
+                    session.refresh(item)
+                    results.append({
+                        "line": line,
+                        "status": "needs_review",
+                        "id": item.id,
+                        "title": item.title,
+                        "error": exc.detail,
+                        "candidates": candidates,
+                    })
+                continue
             results.append({"line": line, "status": "error", "error": exc.detail})
             continue
         except Exception as exc:
@@ -4168,8 +4499,8 @@ def bulk_upload_games(payload: BulkGamesRequest, authorization: Optional[str] = 
                     "status": "success",
                     "id": item.id,
                     "title": item.title,
-                    "unavailable_resources": fetched.get("launchbox_unavailable_resources", []),
-                    "status_note": fetched.get("launchbox_status", ""),
+                    "unavailable_resources": game_data.get("launchbox_unavailable_resources", []),
+                    "status_note": game_data.get("launchbox_status", ""),
                 }
             )
 
@@ -4194,6 +4525,31 @@ def bulk_upload_music(payload: BulkMusicRequest, authorization: Optional[str] = 
         try:
             music_data = fetch_music_album_data(album_part, artist_part)
         except HTTPException as exc:
+            if exc.status_code == 409:
+                try:
+                    candidates = rank_deezer_search_results(album_part, artist_part, limit=5)
+                except Exception:
+                    candidates = []
+                item = MediaItem(
+                    title=album_part,
+                    category="Music",
+                    platform=None,
+                    genre="",
+                    artist=artist_part,
+                )
+                with Session(engine) as session:
+                    session.add(item)
+                    session.commit()
+                    session.refresh(item)
+                    results.append({
+                        "line": line,
+                        "status": "needs_review",
+                        "id": item.id,
+                        "title": item.title,
+                        "error": exc.detail,
+                        "candidates": candidates,
+                    })
+                continue
             results.append({"line": line, "status": "error", "error": exc.detail})
             continue
         except Exception as exc:
@@ -4391,7 +4747,8 @@ def create_system(system_data: dict, authorization: Optional[str] = Header(defau
     """Create a new gaming system with optional image URL or base64 data."""
     require_admin(authorization)
     
-    system_id = system_data.get("id", "").strip()
+    raw_system_id = system_data.get("id", "").strip()
+    system_id = normalize_system_id_slug(raw_system_id)
     name = system_data.get("name", "").strip()
     short_name = system_data.get("shortName", "").strip()
     logo = system_data.get("logo", "").strip()

@@ -82,6 +82,17 @@
     url: string | null;
   };
 
+  type BulkResultEntry = {
+    line: string;
+    status: 'success' | 'error' | 'needs_review';
+    message: string;
+    id?: number;
+    platform?: string;
+    candidates?: Array<Record<string, any>>;
+    resolving?: boolean;
+    resolved?: boolean;
+  };
+
   type DetailPriceData = {
     kind: 'game' | 'music' | 'unknown';
     averageLoose: PriceValue;
@@ -359,6 +370,16 @@
   let launchboxTitleSuggestionsRequestId = 0;
   let musicFetchBusy = false;
   let musicFetchError = '';
+  let musicAlbumSuggestions: Array<{ title: string; artist: string; album_id: number; cover: string }> = [];
+  let musicAlbumSuggestionsOpen = false;
+  let musicAlbumSuggestionsBusy = false;
+  let musicAlbumSuggestionsTimer: ReturnType<typeof setTimeout> | null = null;
+  let musicAlbumSuggestionsRequestId = 0;
+  let priceAlternativesOpen = false;
+  let priceAlternativesBusy = false;
+  let priceAlternativesError = '';
+  let priceAlternatives: Array<Record<string, any>> = [];
+  let priceAlternativesKind: 'game' | 'music' = 'game';
   let launchboxArtPickerOpen = false;
   let launchboxArtPickerBusy = false;
   let launchboxArtPickerError = '';
@@ -373,7 +394,7 @@
   let bulkOpen = false;
   let bulkText = '';
   let bulkBusy = false;
-  let bulkResults: { line: string; status: 'success' | 'error'; message: string }[] = [];
+  let bulkResults: BulkResultEntry[] = [];
   let bulkTotalCount = 0;
   let bulkProcessedCount = 0;
   let bulkProgressPercent = 0;
@@ -510,6 +531,10 @@
     detailPriceFetchError = '';
     detailPriceFetchStatus = '';
     detailPriceFetchProgress = 0;
+    priceAlternativesOpen = false;
+    priceAlternativesBusy = false;
+    priceAlternativesError = '';
+    priceAlternatives = [];
   }
   $: detailRatingDirty = detailEditedStarRating !== detailInitialStarRating;
   $: detailPriceData = parseDetailPriceData(detailItem);
@@ -909,7 +934,7 @@
 
   async function loadGameWishlistFromServer(): Promise<void> {
     try {
-      const res = await fetch('/api/wishlist/games');
+      const res = await fetch(apiPath('/api/wishlist/games'));
       if (!res.ok) return;
       const serverItems: WishlistMediaItem[] = await res.json() as WishlistMediaItem[];
       if (!Array.isArray(serverItems) || serverItems.length === 0) return;
@@ -926,7 +951,7 @@
   async function syncGameWishlistToServer(): Promise<void> {
     if (!adminToken) return;
     try {
-      await fetch('/api/wishlist/games/sync', {
+      await fetch(apiPath('/api/wishlist/games/sync'), {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + adminToken },
         body: JSON.stringify(gameWishlist),
@@ -2715,6 +2740,132 @@
     }
   }
 
+  function closePriceAlternatives() {
+    priceAlternativesOpen = false;
+    priceAlternatives = [];
+    priceAlternativesError = '';
+  }
+
+  async function openPriceAlternatives() {
+    if (!detailItem || priceAlternativesBusy) return;
+    if (detailItem.category !== 'Games' && detailItem.category !== 'Music') return;
+
+    const title = detailIsWishlist && selectedWishlistItem ? selectedWishlistItem.title : detailItem.title;
+    const platform = detailIsWishlist && selectedWishlistItem ? selectedWishlistItem.platform : detailItem.platform;
+    const artist = detailIsWishlist && selectedWishlistItem ? selectedWishlistItem.artist : detailItem.artist;
+
+    priceAlternativesKind = detailItem.category === 'Games' ? 'game' : 'music';
+    priceAlternativesOpen = true;
+    priceAlternativesBusy = true;
+    priceAlternativesError = '';
+    priceAlternatives = [];
+
+    try {
+      const endpoint = priceAlternativesKind === 'game' ? '/api/pricing/game-candidates' : '/api/pricing/music-candidates';
+      const body = priceAlternativesKind === 'game'
+        ? { title, platform }
+        : { title, artist };
+      const response = await fetch(apiPath(endpoint), {
+        method: 'POST',
+        headers: mediaHeaders(),
+        body: JSON.stringify(body),
+      });
+
+      if (response.status === 401) {
+        adminToken = '';
+        localStorage.removeItem('ps2-admin-token');
+        priceAlternativesError = 'Session expired. Log in again.';
+        return;
+      }
+
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        priceAlternativesError = data?.detail || 'Could not find pricing alternatives.';
+        return;
+      }
+
+      priceAlternatives = Array.isArray(data?.results) ? data.results : [];
+      if (!priceAlternatives.length) {
+        priceAlternativesError = 'No alternatives were found.';
+      }
+    } catch {
+      priceAlternativesError = 'Could not find pricing alternatives.';
+    } finally {
+      priceAlternativesBusy = false;
+    }
+  }
+
+  async function applyPriceAlternative(candidate: Record<string, any>) {
+    if (!detailItem || detailPriceFetchBusy) return;
+
+    detailPriceFetchError = '';
+    detailPriceFetchStatus = 'Applying selected pricing source...';
+    detailPriceFetchProgress = 12;
+    detailPriceFetchBusy = true;
+    try {
+      const isGame = priceAlternativesKind === 'game';
+      const endpoint = detailIsWishlist
+        ? apiPath('/api/pricing/fetch-wishlist')
+        : apiPath(`/api/pricing/fetch/${detailItem.id}`);
+
+      const title = detailIsWishlist && selectedWishlistItem ? selectedWishlistItem.title : detailItem.title;
+      const platform = detailIsWishlist && selectedWishlistItem ? selectedWishlistItem.platform : detailItem.platform;
+      const artist = detailIsWishlist && selectedWishlistItem ? selectedWishlistItem.artist : detailItem.artist;
+
+      const body = {
+        title,
+        category: detailItem.category,
+        platform,
+        artist,
+        product_url: isGame ? candidate.product_url : undefined,
+        release_id: !isGame ? candidate.release_id : undefined,
+      };
+
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: mediaHeaders(),
+        body: JSON.stringify(body),
+      });
+      detailPriceFetchProgress = 62;
+
+      if (response.status === 401) {
+        adminToken = '';
+        localStorage.removeItem('ps2-admin-token');
+        detailPriceFetchError = 'Session expired. Log in again.';
+        detailPriceFetchStatus = 'Fetch failed.';
+        detailPriceFetchProgress = 100;
+        return;
+      }
+
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        detailPriceFetchError = payload?.detail || 'Could not apply the selected pricing source.';
+        detailPriceFetchStatus = 'Fetch failed.';
+        detailPriceFetchProgress = 100;
+        return;
+      }
+
+      if (detailIsWishlist && selectedWishlistItem) {
+        updateWishlistMediaItem({
+          ...selectedWishlistItem,
+          price_data_json: (payload as MediaItem | null)?.price_data_json ?? null,
+          price_last_fetched_at: (payload as MediaItem | null)?.price_last_fetched_at ?? null,
+        });
+      } else {
+        upsertMediaItem(payload as MediaItem);
+      }
+      detailPriceFetchStatus = 'Price data updated.';
+      detailPriceFetchProgress = 100;
+      closePriceAlternatives();
+    } catch {
+      detailPriceFetchError = 'Could not apply the selected pricing source.';
+      detailPriceFetchStatus = 'Fetch failed.';
+      detailPriceFetchProgress = 100;
+    } finally {
+      detailPriceFetchBusy = false;
+    }
+  }
+
   function librarySearchTokens(item: MediaItem) {
     const tokens: string[] = [];
     const push = (...values: Array<string | number | null | undefined>) => {
@@ -3113,7 +3264,7 @@
     adminSearchPlatform = section === 'games' ? (selectedConsole ?? 'All') : 'All';
     if (section === 'console') {
       resetWishlistSystemForm();
-    } else if (adminEditingId === null) {
+    } else if (wishlistEditingId === null) {
       resetAdminForm(section === 'music' ? 'Music' : 'Games');
     }
   }
@@ -3281,7 +3432,7 @@
   }
 
   async function bulkUploadWishlist(lines: string[], bulkPlatform: string) {
-    const nextResults: { line: string; status: 'success' | 'error'; message: string }[] = [];
+    const nextResults: BulkResultEntry[] = [];
     let successCount = 0;
     let errorCount = 0;
     const section = wishlistAdminSection;
@@ -3408,9 +3559,10 @@
     const endpointCandidates = libraryAdminTab === 'games'
       ? ['/api/bulk/games', '/api/bulk-games', '/api/games/bulk']
       : ['/api/bulk/music', '/api/bulk-music', '/api/music/bulk'];
-    const nextResults: { line: string; status: 'success' | 'error'; message: string }[] = [];
+    const nextResults: BulkResultEntry[] = [];
     let successCount = 0;
     let errorCount = 0;
+    let needsReviewCount = 0;
     let unavailableResourceCount = 0;
 
     try {
@@ -3480,7 +3632,11 @@
             errorCount += 1;
           } else {
             const singleResult = Array.isArray(data?.results) && data.results.length ? data.results[0] : null;
-            const status = singleResult?.status === 'success' ? 'success' : 'error';
+            const status: 'success' | 'error' | 'needs_review' = singleResult?.status === 'success'
+              ? 'success'
+              : singleResult?.status === 'needs_review'
+                ? 'needs_review'
+                : 'error';
             const statusNote = typeof singleResult?.status_note === 'string' ? singleResult.status_note.trim() : '';
             const unavailableResources = Array.isArray(singleResult?.unavailable_resources)
               ? singleResult.unavailable_resources.filter((entry: unknown) => typeof entry === 'string' && entry.trim())
@@ -3490,6 +3646,8 @@
               if (statusNote || unavailableResources.length) {
                 unavailableResourceCount += 1;
               }
+            } else if (status === 'needs_review') {
+              needsReviewCount += 1;
             } else {
               errorCount += 1;
             }
@@ -3500,7 +3658,12 @@
                 ? (statusNote
                   ? `Added: ${singleResult?.title ?? 'Created item'} (${statusNote})`
                   : `Added: ${singleResult?.title ?? 'Created item'}`)
-                : `Error: ${singleResult?.error ?? 'Unknown upload error'}`,
+                : status === 'needs_review'
+                  ? `Needs review: ${singleResult?.title ?? 'Created item'} (${singleResult?.error ?? 'Ambiguous match'})`
+                  : `Error: ${singleResult?.error ?? 'Unknown upload error'}`,
+              id: typeof singleResult?.id === 'number' ? singleResult.id : undefined,
+              platform: bulkPlatform || undefined,
+              candidates: Array.isArray(singleResult?.candidates) ? singleResult.candidates : undefined,
             });
           }
         } catch {
@@ -3516,14 +3679,16 @@
         bulkProgressPercent = Math.round((bulkProcessedCount / bulkTotalCount) * 100);
         bulkResults = [...nextResults];
         const remaining = Math.max(0, bulkTotalCount - bulkProcessedCount);
-        bulkStatusText = `Processed ${bulkProcessedCount}/${bulkTotalCount}. ${remaining} remaining. ${successCount} succeeded, ${errorCount} failed.`;
+        bulkStatusText = `Processed ${bulkProcessedCount}/${bulkTotalCount}. ${remaining} remaining. ${successCount} succeeded, ${errorCount} failed${needsReviewCount ? `, ${needsReviewCount} need review` : ''}.`;
       }
 
       if (!bulkStatusText && bulkTotalCount > 0) {
-        bulkStatusText = `Processed ${bulkProcessedCount}/${bulkTotalCount}. ${successCount} succeeded, ${errorCount} failed.`;
+        bulkStatusText = `Processed ${bulkProcessedCount}/${bulkTotalCount}. ${successCount} succeeded, ${errorCount} failed${needsReviewCount ? `, ${needsReviewCount} need review` : ''}.`;
       }
       if (unavailableResourceCount > 0) {
         bulkErrorText = `${unavailableResourceCount} successful item${unavailableResourceCount === 1 ? '' : 's'} had missing LaunchBox artwork resources. See details below.`;
+      } else if (needsReviewCount > 0) {
+        bulkErrorText = `${needsReviewCount} item${needsReviewCount === 1 ? '' : 's'} need review - ambiguous match. Resolve below.`;
       } else if (errorCount > 0) {
         bulkErrorText = `${errorCount} item${errorCount === 1 ? '' : 's'} failed. See details below.`;
       }
@@ -3537,6 +3702,62 @@
       if (!bulkStatusText && bulkTotalCount > 0) {
         bulkStatusText = `Processed ${bulkProcessedCount}/${bulkTotalCount}.`;
       }
+    }
+  }
+
+  function updateBulkResultEntry(target: BulkResultEntry, patch: Partial<BulkResultEntry>) {
+    bulkResults = bulkResults.map((entry) => (entry === target ? { ...entry, ...patch } : entry));
+  }
+
+  async function resolveBulkReviewItem(result: BulkResultEntry, candidate: Record<string, any>) {
+    if (!result.id || result.resolving) return;
+    updateBulkResultEntry(result, { resolving: true });
+
+    try {
+      const isGame = libraryAdminTab === 'games';
+      const response = isGame
+        ? await fetch(apiPath('/api/launchbox/game-data'), {
+            method: 'POST',
+            headers: mediaHeaders(),
+            body: JSON.stringify({
+              title: candidate.title,
+              platform: candidate.platform || result.platform,
+              item_id: result.id,
+              launchbox_url: candidate.launchbox_url,
+            }),
+          })
+        : await fetch(apiPath(`/api/fetch-tools/music/${result.id}`), {
+            method: 'POST',
+            headers: mediaHeaders(),
+            body: JSON.stringify({ mode: 'all', force: true, album_id: candidate.album_id }),
+          });
+
+      if (response.status === 401) {
+        adminToken = '';
+        localStorage.removeItem('ps2-admin-token');
+        adminError = 'Session expired. Log in again.';
+        updateBulkResultEntry(result, { resolving: false });
+        return;
+      }
+
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        updateBulkResultEntry(result, {
+          resolving: false,
+          message: `Needs review: ${data?.detail || 'Could not apply the selected match.'}`,
+        });
+        return;
+      }
+
+      updateBulkResultEntry(result, {
+        resolving: false,
+        resolved: true,
+        status: 'success',
+        message: `Added: ${candidate.title}`,
+      });
+      await Promise.all([loadAllMedia(), loadMedia()]);
+    } catch {
+      updateBulkResultEntry(result, { resolving: false, message: 'Needs review: Network failure while resolving.' });
     }
   }
 
@@ -3617,6 +3838,9 @@
 
       if (!response.ok) {
         launchboxFetchError = lastErrorDetail || data?.detail || `LaunchBox request failed (${response.status}).`;
+        if (response.status === 409 && title) {
+          await searchLaunchboxTitleSuggestions(title);
+        }
         return;
       }
 
@@ -3704,22 +3928,47 @@
       clearTimeout(launchboxTitleSuggestionsTimer);
       launchboxTitleSuggestionsTimer = null;
     }
+    if (musicAlbumSuggestionsTimer) {
+      clearTimeout(musicAlbumSuggestionsTimer);
+      musicAlbumSuggestionsTimer = null;
+    }
     const query = (adminForm.title ?? '').trim();
-    if (activeBulkUploadSection() !== 'games' || query.length < LAUNCHBOX_TITLE_MIN_QUERY_LENGTH) {
+    const section = activeBulkUploadSection();
+
+    if (section !== 'games') {
       launchboxTitleSuggestionsRequestId += 1;
       closeLaunchboxTitleSuggestions();
       launchboxTitleSuggestionsBusy = false;
+    }
+    if (section !== 'music') {
+      musicAlbumSuggestionsRequestId += 1;
+      closeMusicAlbumSuggestions();
+      musicAlbumSuggestionsBusy = false;
+    }
+
+    if (query.length < LAUNCHBOX_TITLE_MIN_QUERY_LENGTH) {
       return;
     }
-    launchboxTitleSuggestionsTimer = setTimeout(() => {
-      searchLaunchboxTitleSuggestions(query);
-    }, LAUNCHBOX_TITLE_DEBOUNCE_MS);
+
+    if (section === 'games') {
+      launchboxTitleSuggestionsTimer = setTimeout(() => {
+        searchLaunchboxTitleSuggestions(query);
+      }, LAUNCHBOX_TITLE_DEBOUNCE_MS);
+    } else if (section === 'music') {
+      musicAlbumSuggestionsTimer = setTimeout(() => {
+        searchMusicAlbumSuggestions(query);
+      }, LAUNCHBOX_TITLE_DEBOUNCE_MS);
+    }
   }
 
   function handleAdminTitleFocus() {
     const query = (adminForm.title ?? '').trim();
-    if (query.length >= LAUNCHBOX_TITLE_MIN_QUERY_LENGTH && launchboxTitleSuggestions.length > 0) {
+    if (query.length < LAUNCHBOX_TITLE_MIN_QUERY_LENGTH) return;
+    if (launchboxTitleSuggestions.length > 0) {
       launchboxTitleSuggestionsOpen = true;
+    }
+    if (musicAlbumSuggestions.length > 0) {
+      musicAlbumSuggestionsOpen = true;
     }
   }
 
@@ -3727,6 +3976,7 @@
     // Delay closing so a click on a suggestion registers before the dropdown unmounts.
     setTimeout(() => {
       launchboxTitleSuggestionsOpen = false;
+      musicAlbumSuggestionsOpen = false;
     }, LAUNCHBOX_TITLE_BLUR_CLOSE_DELAY_MS);
   }
 
@@ -3745,7 +3995,7 @@
     await fetchLaunchBoxGameData(manualLaunchboxUrl);
   }
 
-  async function fetchMusicAlbumData() {
+  async function fetchMusicAlbumData(albumIdOverride?: number) {
     musicFetchError = '';
     adminError = '';
     adminMessage = '';
@@ -3756,12 +4006,15 @@
 
     musicFetchBusy = true;
     try {
+      const title = (adminForm.title ?? '').trim();
+      const artist = (adminForm.artist ?? '').trim();
       const response = await fetch(apiPath('/api/deezer/music-data'), {
         method: 'POST',
         headers: mediaHeaders(),
         body: JSON.stringify({
-          title: (adminForm.title ?? '').trim(),
-          artist: (adminForm.artist ?? '').trim(),
+          title,
+          artist,
+          album_id: albumIdOverride ?? null,
         }),
       });
 
@@ -3775,6 +4028,9 @@
       const data = await response.json().catch(() => null);
       if (!response.ok) {
         musicFetchError = data?.detail || `Deezer request failed (${response.status}).`;
+        if (response.status === 409 && title) {
+          await searchMusicAlbumSuggestions(title);
+        }
         return;
       }
 
@@ -3797,6 +4053,51 @@
     } finally {
       musicFetchBusy = false;
     }
+  }
+
+  function closeMusicAlbumSuggestions() {
+    musicAlbumSuggestionsOpen = false;
+    musicAlbumSuggestions = [];
+  }
+
+  async function searchMusicAlbumSuggestions(query: string) {
+    musicAlbumSuggestionsRequestId += 1;
+    const requestId = musicAlbumSuggestionsRequestId;
+    musicAlbumSuggestionsBusy = true;
+    try {
+      const artist = (adminForm.artist ?? '').trim();
+      const response = await fetch(apiPath('/api/deezer/search'), {
+        method: 'POST',
+        headers: mediaHeaders(),
+        body: JSON.stringify({ title: query, artist: artist || null }),
+      });
+      if (requestId !== musicAlbumSuggestionsRequestId) return;
+      if (!response.ok) {
+        musicAlbumSuggestions = [];
+        return;
+      }
+      const data = await response.json().catch(() => null);
+      musicAlbumSuggestions = Array.isArray(data?.results) ? data.results : [];
+      musicAlbumSuggestionsOpen = musicAlbumSuggestions.length > 0;
+    } catch {
+      if (requestId === musicAlbumSuggestionsRequestId) {
+        musicAlbumSuggestions = [];
+      }
+    } finally {
+      if (requestId === musicAlbumSuggestionsRequestId) {
+        musicAlbumSuggestionsBusy = false;
+      }
+    }
+  }
+
+  async function selectMusicAlbumSuggestion(suggestion: { title: string; artist: string; album_id: number; cover: string }) {
+    adminForm = {
+      ...adminForm,
+      title: suggestion.title,
+      artist: suggestion.artist || adminForm.artist,
+    };
+    closeMusicAlbumSuggestions();
+    await fetchMusicAlbumData(suggestion.album_id);
   }
 
 
@@ -4613,15 +4914,21 @@
 
     // Persist new order to backend
     try {
-      await fetch(apiPath('/api/systems/reorder'), {
+      const response = await fetch(apiPath('/api/systems/reorder'), {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${adminToken}` },
         body: JSON.stringify({
           order: editableSystems.map((s) => s.id),
         }),
       });
+      if (!response.ok) {
+        systemError = 'Could not save the new system order. Reloading previous order.';
+        await loadSystemsFromAPI();
+      }
     } catch (error) {
       console.warn('Failed to persist system order:', error);
+      systemError = 'Could not save the new system order. Reloading previous order.';
+      await loadSystemsFromAPI();
     }
 
     draggedSystemId = null;
@@ -6160,8 +6467,57 @@
                       on:click={fetchDetailPriceData}
                       disabled={detailPriceFetchBusy}
                     >{detailPriceFetchBusy ? 'Fetching...' : 'Fetch Price Data'}</button>
+                    <button
+                      type="button"
+                      class="details-price-alternatives details-price-action"
+                      on:click={openPriceAlternatives}
+                      disabled={priceAlternativesBusy || detailPriceFetchBusy}
+                    >{priceAlternativesBusy ? 'Searching...' : 'Show Alternatives'}</button>
                     <p class="details-price-last-fetch">LAST PRICE DATA FETCH: {formatFetchDate(detailItem.price_last_fetched_at)}</p>
                   </div>
+
+                  {#if priceAlternativesOpen}
+                    <div class="details-price-alternatives-panel">
+                      <div class="details-price-alternatives-header">
+                        <span>Pricing Alternatives</span>
+                        <button type="button" class="details-price-alternatives-close" on:click={closePriceAlternatives} aria-label="Close alternatives">×</button>
+                      </div>
+                      {#if priceAlternativesError}
+                        <p class="details-price-alternatives-error">{priceAlternativesError}</p>
+                      {:else if !priceAlternativesBusy && priceAlternatives.length === 0}
+                        <p class="details-price-alternatives-error">No alternatives found.</p>
+                      {/if}
+                      <ul class="details-price-alternatives-list">
+                        {#each priceAlternatives as candidate}
+                          <li>
+                            <button
+                              type="button"
+                              class="details-price-alternative-option"
+                              on:click={() => applyPriceAlternative(candidate)}
+                              disabled={detailPriceFetchBusy}
+                            >
+                              <span class="details-price-alternative-title">
+                                {candidate.title}
+                                {#if priceAlternativesKind === 'game' && candidate.platform}
+                                  <span class="details-price-alternative-sub">({candidate.platform})</span>
+                                {/if}
+                                {#if priceAlternativesKind === 'music' && candidate.year}
+                                  <span class="details-price-alternative-sub">({candidate.year}{candidate.is_limited ? ', Limited' : ''})</span>
+                                {/if}
+                              </span>
+                              <span class="details-price-alternative-value">
+                                {#if priceAlternativesKind === 'game'}
+                                  {formatPrice(candidate.average?.loose?.value)} / {formatPrice(candidate.average?.cib?.value)} / {formatPrice(candidate.average?.new?.value)}
+                                {:else}
+                                  {formatPrice(candidate.lowest_price)}
+                                {/if}
+                              </span>
+                            </button>
+                          </li>
+                        {/each}
+                      </ul>
+                    </div>
+                  {/if}
                 {/if}
 
                 {#if detailPriceFetchStatus || detailPriceFetchError || detailPriceFetchBusy}
@@ -6765,9 +7121,32 @@
                   {#if bulkResults.length}
                     <div class="bulk-result-list">
                       {#each bulkResults as result}
-                        <div class="bulk-result-item" class:bulk-success={result.status === 'success'} class:bulk-error={result.status === 'error'}>
+                        <div
+                          class="bulk-result-item"
+                          class:bulk-success={result.status === 'success'}
+                          class:bulk-error={result.status === 'error'}
+                          class:bulk-needs-review={result.status === 'needs_review'}
+                        >
                           <span class="bulk-result-line">{result.line}</span>
                           <span class="bulk-result-msg">{result.message}</span>
+                          {#if result.status === 'needs_review' && Array.isArray(result.candidates) && result.candidates.length}
+                            <ul class="bulk-review-candidates">
+                              {#each result.candidates as candidate}
+                                <li>
+                                  <button
+                                    type="button"
+                                    class="bulk-review-candidate"
+                                    disabled={result.resolving}
+                                    on:click={() => resolveBulkReviewItem(result, candidate)}
+                                  >
+                                    {candidate.title}
+                                    {#if candidate.platform}<span class="bulk-review-candidate-sub">({candidate.platform})</span>{/if}
+                                    {#if candidate.artist}<span class="bulk-review-candidate-sub">({candidate.artist})</span>{/if}
+                                  </button>
+                                </li>
+                              {/each}
+                            </ul>
+                          {/if}
                         </div>
                       {/each}
                     </div>
@@ -7014,6 +7393,28 @@
                                 <span class="admin-title-suggestion-title">{suggestion.title}</span>
                                 {#if suggestion.platform}
                                   <span class="admin-title-suggestion-platform">{suggestion.platform}</span>
+                                {/if}
+                              </button>
+                            </li>
+                          {/each}
+                        {/if}
+                      </ul>
+                    {/if}
+                    {#if musicAlbumSuggestionsOpen && (musicAlbumSuggestions.length > 0 || musicAlbumSuggestionsBusy)}
+                      <ul class="admin-title-suggestions">
+                        {#if musicAlbumSuggestionsBusy}
+                          <li class="admin-title-suggestion admin-title-suggestion--status">Searching Deezer...</li>
+                        {:else}
+                          {#each musicAlbumSuggestions as suggestion}
+                            <li>
+                              <button
+                                type="button"
+                                class="admin-title-suggestion"
+                                on:mousedown|preventDefault={() => selectMusicAlbumSuggestion(suggestion)}
+                              >
+                                <span class="admin-title-suggestion-title">{suggestion.title}</span>
+                                {#if suggestion.artist}
+                                  <span class="admin-title-suggestion-platform">{suggestion.artist}</span>
                                 {/if}
                               </button>
                             </li>
@@ -7382,6 +7783,28 @@
                         {/if}
                       </ul>
                     {/if}
+                    {#if musicAlbumSuggestionsOpen && (musicAlbumSuggestions.length > 0 || musicAlbumSuggestionsBusy)}
+                      <ul class="admin-title-suggestions">
+                        {#if musicAlbumSuggestionsBusy}
+                          <li class="admin-title-suggestion admin-title-suggestion--status">Searching Deezer...</li>
+                        {:else}
+                          {#each musicAlbumSuggestions as suggestion}
+                            <li>
+                              <button
+                                type="button"
+                                class="admin-title-suggestion"
+                                on:mousedown|preventDefault={() => selectMusicAlbumSuggestion(suggestion)}
+                              >
+                                <span class="admin-title-suggestion-title">{suggestion.title}</span>
+                                {#if suggestion.artist}
+                                  <span class="admin-title-suggestion-platform">{suggestion.artist}</span>
+                                {/if}
+                              </button>
+                            </li>
+                          {/each}
+                        {/if}
+                      </ul>
+                    {/if}
                   </div>
 
                   {#if libraryAdminTab === 'games'}
@@ -7585,7 +8008,7 @@
                   </div>
                   
                   <div class="form-actions">
-                    <button type="submit" disabled={adminBusy}>{adminEditingId ? 'Save Changes' : 'Create Item'}</button>
+                    <button type="submit" disabled={adminBusy}>{adminEditingId === -1 ? 'Create Item' : 'Save Changes'}</button>
                     <button type="button" on:click={() => { adminEditingId = null; adminContextItem = null; }}>Clear</button>
                   </div>
 
@@ -7618,6 +8041,12 @@
                     resetAdminForm(libraryAdminTab === 'music' ? 'Music' : 'Games');
                     adminEditingId = -1;
                   }}>Create New {libraryAdminTab === 'wishlists' ? (wishlistAdminSection === 'console' ? 'Console' : wishlistAdminSection === 'games' ? 'Game' : 'Album') : libraryAdminTab === 'games' ? 'Game' : 'Album'}</button>
+                  {#if adminError}
+                    <p class="admin-error">{adminError}</p>
+                  {/if}
+                  {#if adminMessage}
+                    <p class="admin-status">{adminMessage}</p>
+                  {/if}
                 </div>
               {/if}
             </div>

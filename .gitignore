@@ -6,3 +6,8 @@ node_modules/
 build/
 .DS_Store
 .env
+.pytest_cache/
+*.bak
+test-results/
+playwright-report/
+blob-report/
