@@ -55,6 +55,165 @@ test('game search invalidates shortened queries and supports keyboard selection'
   }
 });
 
+test('changing platform invalidates game suggestions and reports a provider outage', async ({ page }) => {
+  await loginAsAdminInLibrary(page);
+  let release = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let oldRequested = false;
+  await page.route('**/api/launchbox/search', async route => {
+    const body = route.request().postDataJSON();
+    if (body.platform === 'PlayStation 2') {
+      oldRequested = true;
+      await gate;
+      return route.fulfill({ json: { results: [{
+        title: 'Old Platform Result', platform: 'PlayStation 2',
+        launchbox_url: 'https://gamesdb.launchbox-app.com/games/details/1',
+      }] } });
+    }
+    return route.fulfill({ status: 503, json: { detail: 'Game provider unavailable.' } });
+  });
+  try {
+    await page.getByRole('button', { name: 'Add Game' }).click();
+    await page.locator('#admin-platform').selectOption({ label: 'PlayStation 2' });
+    await page.locator('#admin-item-title').fill('Example Game');
+    await expect.poll(() => oldRequested).toBe(true);
+    await page.locator('#admin-platform').selectOption({ label: 'PlayStation 3' });
+    release();
+    await expect(page.getByRole('option', { name: /Old Platform Result/ })).toHaveCount(0);
+    await expect(page.getByRole('alert').filter({ hasText: 'Game provider unavailable.' })).toBeVisible();
+  } finally {
+    release();
+  }
+});
+
+test('changing platform while game details load preserves the current draft', async ({ page }) => {
+  await loginAsAdminInLibrary(page);
+  let release = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let requested = false;
+  await page.route('**/api/launchbox/game-data', async route => {
+    requested = true;
+    await gate;
+    await route.fulfill({ json: { title: 'Old Platform Result', notes: 'Stale overview', data_source: 'launchbox' } });
+  });
+  try {
+    await page.getByRole('button', { name: 'Add Game' }).click();
+    await page.locator('#admin-platform').selectOption({ label: 'PlayStation 2' });
+    await page.locator('#admin-item-title').fill('Example Game');
+    await page.getByRole('button', { name: 'Fetch Game Data' }).click();
+    await expect.poll(() => requested).toBe(true);
+    await page.locator('#admin-platform').selectOption({ label: 'PlayStation 3' });
+    release();
+    await expect(page.locator('.admin-form')).toContainText('fetched data was not applied');
+    await expect(page.locator('#admin-item-title')).toHaveValue('Example Game');
+    await expect(page.locator('#admin-platform')).toHaveValue('PlayStation 3');
+    await expect(page.locator('#admin-notes')).toHaveValue('');
+  } finally {
+    release();
+  }
+});
+
+test('changing artist invalidates in-flight album suggestions and shows provider errors', async ({ page }) => {
+  let release = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let oldRequested = false;
+  await page.route('**/api/deezer/search', async route => {
+    const body = route.request().postDataJSON();
+    if (body.artist === 'Original Artist') {
+      oldRequested = true;
+      await gate;
+      return route.fulfill({ json: { results: [{ title: 'Stale Album', artist: 'Original Artist', album_id: 1 }] } });
+    }
+    return route.fulfill({ status: 503, json: { detail: 'Album provider unavailable.' } });
+  });
+  try {
+    await page.goto('/');
+    await page.locator('.boot-screen').press('Space');
+    await page.getByRole('button', { name: 'Music', exact: true }).click();
+    await page.locator('.admin-launch').click();
+    await page.locator('#admin-password').fill('test-admin-password');
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await page.locator('.admin-panel .popup-close').click();
+    await page.getByRole('button', { name: 'Add Album' }).click();
+    await page.locator('#admin-item-title').fill('Discovery');
+    await page.locator('#admin-artist').fill('Original Artist');
+    await expect.poll(() => oldRequested).toBe(true);
+    await page.locator('#admin-artist').fill('New Artist');
+    release();
+    await expect(page.getByRole('option', { name: /Stale Album/ })).toHaveCount(0);
+    await expect(page.getByRole('alert').filter({ hasText: 'Album provider unavailable.' })).toBeVisible();
+  } finally {
+    release();
+  }
+});
+
+for (const changedField of ['artist', 'notes'] as const) {
+test(`changing ${changedField} while music details load leaves the current draft unchanged`, async ({ page }) => {
+  let release = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let requested = false;
+  await page.route('**/api/deezer/search', route => route.fulfill({ json: { results: [] } }));
+  await page.route('**/api/deezer/music-data', async route => {
+    requested = true;
+    await gate;
+    await route.fulfill({ json: { title: 'Discovery', artist: 'Old Artist', genre: 'Electronic', notes: 'Stale notes' } });
+  });
+  try {
+    await page.goto('/');
+    await page.locator('.boot-screen').press('Space');
+    await page.getByRole('button', { name: 'Music', exact: true }).click();
+    await page.locator('.admin-launch').click();
+    await page.locator('#admin-password').fill('test-admin-password');
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await page.locator('.admin-panel .popup-close').click();
+    await page.getByRole('button', { name: 'Add Album' }).click();
+    await page.locator('#admin-item-title').fill('Discovery');
+    await page.locator('#admin-artist').fill('Old Artist');
+    await page.getByRole('button', { name: 'Fetch Music Data' }).click();
+    await expect.poll(() => requested).toBe(true);
+    if (changedField === 'artist') await page.locator('#admin-artist').fill('New Artist');
+    else await page.locator('#admin-notes').fill('Personal note');
+    release();
+    await expect(page.locator('.admin-form')).toContainText('fetched data was not applied');
+    await expect(page.locator('#admin-artist')).toHaveValue(changedField === 'artist' ? 'New Artist' : 'Old Artist');
+    await expect(page.locator('#admin-notes')).toHaveValue(changedField === 'notes' ? 'Personal note' : '');
+  } finally {
+    release();
+  }
+});
+}
+
+test('a failed pressing cover is reported and cannot be applied', async ({ page }) => {
+  const releaseId = 'f31f2430-2d53-45f5-9c2c-bd83ea57e48a';
+  await page.route('**/api/deezer/search', route => route.fulfill({ json: { results: [] } }));
+  await page.route('**/broken-cover.jpg', route => route.abort());
+  await page.route('**/api/music/releases/search', route => route.fulfill({ json: { results: [{
+    release_id: releaseId, title: 'Discovery', artist: 'Daft Punk', date: '', country: '', edition: 'Blue vinyl',
+  }] } }));
+  await page.route('**/api/music/releases/data', route => route.fulfill({ json: {
+    title: 'Discovery', artist: 'Daft Punk', genre: '', release_date: null, year_released: null,
+    notes: 'Release notes', images: ['https://example.com/broken-cover.jpg'],
+    source_url: `https://musicbrainz.org/release/${releaseId}`, status_note: '',
+  } }));
+  await page.goto('/');
+  await page.locator('.boot-screen').press('Space');
+  await page.getByRole('button', { name: 'Music', exact: true }).click();
+  await page.locator('.admin-launch').click();
+  await page.locator('#admin-password').fill('test-admin-password');
+  await page.getByRole('button', { name: 'Log In' }).click();
+  await page.locator('.admin-panel .popup-close').click();
+  await page.getByRole('button', { name: 'Add Album' }).click();
+  await page.locator('#admin-item-title').fill('Discovery');
+  await page.locator('#admin-artist').fill('Daft Punk');
+  await page.getByRole('button', { name: 'Search vinyl releases' }).click();
+  await page.locator('.release-results').getByRole('button', { name: /Blue vinyl/ }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'artwork could not be loaded' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Select this release cover' })).toBeDisabled();
+  await page.getByRole('button', { name: 'Apply release to draft' }).click();
+  await expect(page.locator('.admin-loaded-art-preview--empty')).toBeVisible();
+  await expect(page.locator('#admin-notes')).toHaveValue('Release notes');
+});
+
 for (const wishlist of [false, true]) {
   test(`vinyl pressing selection preserves titles and updates only the ${wishlist ? 'wish list' : 'owned'} draft`, async ({ page }) => {
     const releaseId = 'f31f2430-2d53-45f5-9c2c-bd83ea57e48a';
@@ -92,11 +251,18 @@ for (const wishlist of [false, true]) {
       await page.getByRole('button', { name: 'Add Album' }).click();
       await page.locator('#admin-item-title').fill('Discovery [Limited Blue Vinyl]');
       await page.locator('#admin-artist').fill('Daft Punk');
-      await page.locator('#admin-notes').fill('My copy is signed.');
+      const previousNotes = 'My copy is signed.\n\nRelease: https://www.discogs.com/release/123';
+      await page.locator('#admin-notes').fill(previousNotes);
       await page.getByRole('button', { name: 'Search vinyl releases' }).click();
       await page.locator('.release-results').getByRole('button', { name: /Limited blue vinyl/ }).click();
+      await expect(page.getByRole('alert').filter({ hasText: 'Remove the existing Release link' })).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Apply release to draft' })).toBeDisabled();
+      await expect(page.locator('#admin-notes')).toHaveValue(previousNotes);
+      await page.locator('#admin-notes').fill('My copy is signed.');
       await page.getByRole('button', { name: 'Apply release to draft' }).click();
       await expect(page.locator('#admin-item-title')).toHaveValue('Discovery [Limited Blue Vinyl]');
+      await expect(page.locator('#admin-notes')).toHaveValue(`My copy is signed.\n\nRelease: ${sourceUrl}\nLimited blue vinyl\nTrack listing:\n1. One More Time`);
+      await page.getByRole('button', { name: 'Apply release to draft' }).click();
       await expect(page.locator('#admin-notes')).toHaveValue(`My copy is signed.\n\nRelease: ${sourceUrl}\nLimited blue vinyl\nTrack listing:\n1. One More Time`);
       expect(writes).toBe(0);
       if (!wishlist) {
@@ -158,6 +324,53 @@ test('admin can create, find, and delete a game entry', async ({ page }) => {
   await expect(page.locator('.admin-row', { hasText: title })).toHaveCount(0);
 });
 
+async function deleteCreatedMedia(page: import('@playwright/test').Page, ids: number[]) {
+  if (ids.length === 0) return;
+  const login = await page.request.post('/api/admin/login', { data: { password: 'test-admin-password' } });
+  const headers = { Authorization: `Bearer ${(await login.json()).token}` };
+  for (const id of ids) {
+    const response = await page.request.delete(`/api/media/${id}`, { headers });
+    expect(response.ok()).toBeTruthy();
+  }
+}
+
+test('create form focuses the title and saves consecutive games without leaving the form', async ({ page }) => {
+  const createdIds: number[] = [];
+  try {
+    await loginAsAdminInLibrary(page);
+    await page.getByRole('button', { name: 'Add Game', exact: true }).click();
+    const title = page.locator('#admin-item-title');
+    await expect(title).toBeFocused();
+    const defaultPlatform = await page.locator('#admin-platform').inputValue();
+
+    await title.fill('Quick Add Game One');
+    await page.locator('#admin-game-genres').selectOption('Action');
+    const firstCreation = page.waitForResponse(response =>
+      response.url().endsWith('/api/media') && response.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Save & Add Another' }).click();
+    const firstResponse = await firstCreation;
+    expect(firstResponse.ok()).toBeTruthy();
+    createdIds.push((await firstResponse.json()).id);
+    await expect(title).toHaveValue('');
+    await expect(title).toBeFocused();
+    await expect(page.locator('.admin-status')).toContainText('Ready for another');
+    await expect(page.locator('#admin-platform')).toHaveValue(defaultPlatform);
+
+    await title.fill('Quick Add Game Two');
+    await page.locator('#admin-game-genres').selectOption('Action');
+    const secondCreation = page.waitForResponse(response =>
+      response.url().endsWith('/api/media') && response.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Create Item' }).click();
+    const secondResponse = await secondCreation;
+    expect(secondResponse.ok()).toBeTruthy();
+    createdIds.push((await secondResponse.json()).id);
+    await expect(page.locator('.admin-status')).toContainText('Item added');
+    expect(createdIds).toHaveLength(2);
+  } finally {
+    await deleteCreatedMedia(page, createdIds);
+  }
+});
+
 test('admin can create, find, and delete a music entry', async ({ page }) => {
   const login = await page.request.post('/api/admin/login', { data: { password: 'test-admin-password' } });
   const headers = { Authorization: `Bearer ${(await login.json()).token}` };
@@ -201,6 +414,53 @@ test('admin can create, find, and delete a music entry', async ({ page }) => {
     expect((await page.request.get(`/api/media/${id}`)).status()).toBe(404);
   } finally {
     if (id) await page.request.delete(`/api/media/${id}`, { headers });
+  }
+});
+
+test('music creation supports consecutive albums without returning to the manager', async ({ page }) => {
+  const createdIds: number[] = [];
+  await page.route('**/api/deezer/search', route => route.fulfill({ json: { results: [] } }));
+  await page.route('**/api/media', route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    return route.continue({ postData: JSON.stringify({ ...route.request().postDataJSON(), price_data_json: '{}' }) });
+  });
+  try {
+    await page.goto('/');
+    await page.locator('.boot-screen').press('Space');
+    await page.getByRole('button', { name: 'Music', exact: true }).click();
+    await page.locator('.admin-launch').click();
+    await page.locator('#admin-password').fill('test-admin-password');
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await page.locator('.admin-panel .popup-close').click();
+    await page.getByRole('button', { name: 'Add Album', exact: true }).click();
+
+    const title = page.locator('#admin-item-title');
+    await expect(title).toBeFocused();
+    await title.fill('Quick Add Album One');
+    await page.locator('#admin-artist').fill('Test Artist');
+    await page.locator('#admin-music-genre').selectOption('Rock');
+    const firstCreation = page.waitForResponse(response =>
+      response.url().endsWith('/api/media') && response.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Save & Add Another' }).click();
+    const firstResponse = await firstCreation;
+    expect(firstResponse.ok()).toBeTruthy();
+    createdIds.push((await firstResponse.json()).id);
+    await expect(title).toHaveValue('');
+    await expect(title).toBeFocused();
+
+    await title.fill('Quick Add Album Two');
+    await page.locator('#admin-artist').fill('Test Artist');
+    await page.locator('#admin-music-genre').selectOption('Rock');
+    const secondCreation = page.waitForResponse(response =>
+      response.url().endsWith('/api/media') && response.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Create Item' }).click();
+    const secondResponse = await secondCreation;
+    expect(secondResponse.ok()).toBeTruthy();
+    createdIds.push((await secondResponse.json()).id);
+    await expect(page.locator('.admin-status')).toContainText('Item added');
+    expect(createdIds).toHaveLength(2);
+  } finally {
+    await deleteCreatedMedia(page, createdIds);
   }
 });
 
@@ -320,37 +580,40 @@ for (const wishlist of [false, true]) {
   });
 }
 
-test('album art selection contains focus and restores it after choosing an option', async ({ page }) => {
-  const image = 'data:image/png;base64,iVBORw0KGgo=';
-  await page.route('**/api/deezer/search', route => route.fulfill({ json: { results: [] } }));
-  await page.route('**/api/discogs/music-art-options', route => route.fulfill({
-    json: { options_by_source: { discogs: [image], deezer: [] } },
-  }));
-  await page.goto('/');
-  await page.locator('.boot-screen').press('Space');
-  await page.getByRole('button', { name: 'Music', exact: true }).click();
-  await page.locator('.admin-launch').click();
-  await page.locator('#admin-password').fill('test-admin-password');
-  await page.getByRole('button', { name: 'Log In' }).click();
-  await expect(page.locator('.admin-hub-card')).toHaveCount(4);
-  await page.locator('.admin-panel .popup-close').click();
-  await page.getByRole('button', { name: 'Add Album' }).click();
-  await page.locator('#admin-item-title').fill('Artwork Test');
-  await page.locator('#admin-artist').fill('Test Artist');
-  const opener = page.getByRole('button', { name: 'Choose album art from Discogs and Deezer' });
-  await opener.click();
-  const dialog = page.getByRole('dialog', { name: 'Choose Album Art' });
-  const close = dialog.getByRole('button', { name: 'Close art selector' });
-  const option = dialog.getByRole('button', { name: 'Select Discogs Album Art option 1' });
-  await expect(close).toBeFocused();
-  await expect(option).toBeVisible();
-  await page.keyboard.press('Shift+Tab');
-  await expect(option).toBeFocused();
-  await page.keyboard.press('Enter');
-  await expect(dialog).toHaveCount(0);
-  await expect(opener).toBeFocused();
-  await expect(opener.locator('img')).toHaveAttribute('src', image);
-});
+for (const wishlist of [false, true]) {
+  test(`album art selection contains focus and restores it in the ${wishlist ? 'wish list' : 'library'}`, async ({ page }) => {
+    const image = 'data:image/png;base64,iVBORw0KGgo=';
+    await page.route('**/api/deezer/search', route => route.fulfill({ json: { results: [] } }));
+    await page.route('**/api/discogs/music-art-options', route => route.fulfill({
+      json: { options_by_source: { discogs: [image], deezer: [] } },
+    }));
+    await page.goto('/');
+    await page.locator('.boot-screen').press('Space');
+    await page.getByRole('button', { name: 'Music', exact: true }).click();
+    await page.locator('.admin-launch').click();
+    await page.locator('#admin-password').fill('test-admin-password');
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await expect(page.locator('.admin-hub-card')).toHaveCount(4);
+    await page.locator('.admin-panel .popup-close').click();
+    if (wishlist) await page.getByRole('button', { name: 'Show Music Wish List' }).click();
+    await page.getByRole('button', { name: 'Add Album' }).click();
+    await page.locator('#admin-item-title').fill('Artwork Test');
+    await page.locator('#admin-artist').fill('Test Artist');
+    const opener = page.getByRole('button', { name: 'Choose album art from Discogs and Deezer' });
+    await opener.click();
+    const dialog = page.getByRole('dialog', { name: 'Choose Album Art' });
+    const close = dialog.getByRole('button', { name: 'Close art selector' });
+    const option = dialog.getByRole('button', { name: 'Select Discogs Album Art option 1' });
+    await expect(close).toBeFocused();
+    await expect(option).toBeVisible();
+    await page.keyboard.press('Shift+Tab');
+    await expect(option).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(dialog).toHaveCount(0);
+    await expect(opener).toBeFocused();
+    await expect(opener.locator('img')).toHaveAttribute('src', image);
+  });
+}
 
 test('owned price refresh rejects another item and preserves the current item fields', async ({ page }) => {
   const login = await page.request.post('/api/admin/login', { data: { password: 'test-admin-password' } });

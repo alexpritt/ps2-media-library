@@ -45,6 +45,16 @@ class VinylReleaseTests(unittest.TestCase):
         self.assertIn("Track listing:\n1. One More Time", result["notes"])
         self.assertIn(self.release_id, result["source_url"])
 
+    def test_discogs_release_notes_are_included_with_source_attribution(self):
+        release = {
+            "title": "Discovery", "year": 2001, "country": "UK", "notes": "  Original 2001 pressing.  ",
+            "artists": [{"name": "Daft Punk"}], "tracklist": [], "labels": [], "formats": [],
+        }
+        with patch.object(main, "pricing_get", return_value=FakeResponse(release)) as get:
+            result = music_releases.fetch_release("123", "discogs", main.pricing_get)
+        get.assert_called_once_with("https://api.discogs.com/releases/123")
+        self.assertIn("Release notes (Discogs):\nOriginal 2001 pressing.", result["notes"])
+
     def test_missing_release_art_is_explicit_not_base_album_fallback(self):
         response = requests.Response()
         response.status_code = 404
@@ -55,6 +65,46 @@ class VinylReleaseTests(unittest.TestCase):
         self.assertEqual(result["images"], [])
         self.assertIn("specific release", result["status_note"])
         self.assertEqual(get.call_count, 2)
+
+    def test_artwork_outage_preserves_release_details_and_reports_failure(self):
+        for error in [HTTPException(status_code=503, detail="rate-limited"), requests.Timeout("timeout")]:
+            with self.subTest(error=type(error).__name__), patch.object(
+                main, "pricing_get", side_effect=[FakeResponse(self.release), error]
+            ) as get:
+                result = music_releases.fetch_release(self.release_id, "musicbrainz", get)
+            self.assertEqual(result["images"], [])
+            self.assertIn("Cover Art Archive is unavailable", result["status_note"])
+            self.assertIn("limited blue vinyl", result["notes"])
+            self.assertEqual(result["release_date"], "2021")
+            self.assertEqual(get.call_count, 2)
+
+    def test_release_search_outages_are_reported_without_empty_success(self):
+        main.admin_tokens["release-search-token"] = True
+        try:
+            for error in [requests.Timeout("timeout"), HTTPException(status_code=503, detail="provider refused request")]:
+                with self.subTest(error=type(error).__name__), patch.object(main, "pricing_get", side_effect=error):
+                    with self.assertRaises(HTTPException) as caught:
+                        main.search_music_releases(
+                            main.MusicReleaseSearchRequest(title="Discovery", artist="Daft Punk"),
+                            authorization="Bearer release-search-token",
+                        )
+                self.assertEqual(caught.exception.status_code, 502 if isinstance(error, requests.Timeout) else 503)
+        finally:
+            main.admin_tokens.pop("release-search-token", None)
+
+    def test_release_metadata_outages_are_reported_without_partial_success(self):
+        main.admin_tokens["release-data-token"] = True
+        try:
+            for error in [requests.Timeout("timeout"), HTTPException(status_code=503, detail="provider refused request")]:
+                with self.subTest(error=type(error).__name__), patch.object(main, "pricing_get", side_effect=error):
+                    with self.assertRaises(HTTPException) as caught:
+                        main.get_music_release(
+                            main.MusicReleaseRequest(release_id=self.release_id),
+                            authorization="Bearer release-data-token",
+                        )
+                self.assertEqual(caught.exception.status_code, 502 if isinstance(error, requests.Timeout) else 503)
+        finally:
+            main.admin_tokens.pop("release-data-token", None)
 
     def test_invalid_release_id_does_not_request_arbitrary_urls(self):
         with patch.object(main, "pricing_get") as get:
@@ -80,6 +130,103 @@ class VinylReleaseTests(unittest.TestCase):
             owned = main.MediaItem(title="Album", artist="Artist", category="Music", genre="", notes="Selected physical pressing")
             main.process_fetch_tool_music_item(owned, "all", True)
             self.assertEqual(owned.notes, "Selected physical pressing")
+
+    def test_bulk_fetch_refreshes_only_the_selected_physical_release(self):
+        notes = f"My copy\n\nRelease: https://musicbrainz.org/release/{self.release_id}"
+        item = main.MediaItem(title="Discovery [Blue Vinyl]", artist="Daft Punk", category="Music",
+                              genre="Old", notes=notes, cover_image="existing")
+        release = {"images": ["https://example.com/selected.jpg"], "genre": "",
+                   "release_date": "2021-03-12", "notes": "provider notes", "status_note": "Selected pressing."}
+        with patch.object(main, "fetch_release", return_value=release) as get, patch.object(
+            main, "fetch_music_album_data", side_effect=AssertionError("digital metadata must not replace pressing")
+        ):
+            result = main.process_fetch_tool_music_item(item, "all", True)
+        get.assert_called_once_with(self.release_id, "musicbrainz", main.pricing_get)
+        self.assertEqual(item.cover_image, "https://example.com/selected.jpg")
+        self.assertEqual(item.notes, notes)
+        self.assertEqual(item.year_released, 2021)
+        self.assertEqual(result["status_note"], "Selected pressing.")
+
+    def test_missing_pressing_art_never_replaces_existing_art_with_digital_art(self):
+        item = main.MediaItem(title="Discovery", artist="Daft Punk", category="Music", genre="",
+                              notes=f"Release: https://musicbrainz.org/release/{self.release_id}",
+                              cover_image="existing")
+        with patch.object(main, "fetch_release", return_value={"images": [], "status_note": "No front art."}), patch.object(
+            main, "fetch_music_album_data", side_effect=AssertionError("digital fallback prohibited")
+        ):
+            result = main.process_fetch_tool_music_item(item, "art", True)
+        self.assertEqual(item.cover_image, "existing")
+        self.assertEqual(result["status_note"], "No front art.")
+
+    def test_unselected_limited_edition_does_not_receive_digital_art_or_dates(self):
+        item = main.MediaItem(title="Discovery [Limited Blue Vinyl]", artist="Daft Punk", category="Music",
+                              genre="", cover_image="existing", release_date="2022-01-01", year_released=2022)
+        with patch.object(main, "fetch_music_album_data", return_value={
+            "coverImage": "digital-cover", "release_date": "2001-01-01", "year_released": 2001,
+            "genre": "Electronic",
+        }):
+            result = main.process_fetch_tool_music_item(item, "all", True)
+        self.assertEqual((item.cover_image, item.release_date, item.year_released), ("existing", "2022-01-01", 2022))
+        self.assertEqual(item.genre, "Electronic")
+        self.assertIn("no pressing is selected", result["status_note"])
+
+    def test_multiple_selected_pressings_require_review_without_provider_calls(self):
+        item = main.MediaItem(title="Discovery", artist="Daft Punk", category="Music", genre="",
+                              notes=f"Release: https://musicbrainz.org/release/{self.release_id}\n\nRelease: https://www.discogs.com/release/123")
+        with patch.object(main, "fetch_release") as get:
+            with self.assertRaises(HTTPException) as caught:
+                main.process_fetch_tool_music_item(item, "all", True)
+        self.assertEqual(caught.exception.status_code, 409)
+        get.assert_not_called()
+
+    def test_price_fetch_uses_exact_discogs_release_or_requires_explicit_mapping(self):
+        item = main.MediaItem(title="Discovery", artist="Daft Punk", category="Music", genre="",
+                              notes="Release: https://www.discogs.com/release/123")
+        with patch.object(main, "fetch_discogs_release_price_data", return_value={"kind": "music"}) as get, patch.object(
+            main, "fetch_discogs_price_data", side_effect=AssertionError("must not guess")
+        ):
+            main.fetch_price_data_for_item(item)
+            get.assert_called_once_with(123)
+            item.notes = f"Release: https://musicbrainz.org/release/{self.release_id}"
+            with self.assertRaises(HTTPException) as caught:
+                main.fetch_price_data_for_item(item)
+        self.assertEqual(caught.exception.status_code, 409)
+
+    def test_preview_returns_selected_release_result_without_persisting(self):
+        notes = f"Release: https://musicbrainz.org/release/{self.release_id}"
+        main.admin_tokens["preview-token"] = True
+        try:
+            with patch.object(main, "fetch_release", return_value={
+                "images": [], "release_date": "2021-01-02", "status_note": "No front art."
+            }):
+                result = main.preview_music_fetch(main.MusicFetchPreviewRequest(
+                    title="Discovery", artist="Daft Punk", notes=notes, mode="all", force=True,
+                    cover_image="existing",
+                ), authorization="Bearer preview-token")
+        finally:
+            main.admin_tokens.pop("preview-token", None)
+        self.assertEqual(result["coverImage"], "existing")
+        self.assertEqual(result["notes"], notes)
+        self.assertEqual(result["status_note"], "No front art.")
+
+    def test_explicit_digital_lookup_does_not_replace_selected_pressing_art_or_dates(self):
+        main.admin_tokens["pressing-token"] = True
+        try:
+            with patch.object(main, "fetch_music_album_data", return_value={
+                "genre": "Electronic", "coverImage": "digital-cover",
+                "release_date": "2001-01-01", "year_released": 2001,
+            }):
+                result = main.fetch_music_data(main.DeezerMusicDataRequest(
+                    title="Discovery", artist="Daft Punk",
+                    notes=f"Release: https://musicbrainz.org/release/{self.release_id}",
+                ), authorization="Bearer pressing-token")
+        finally:
+            main.admin_tokens.pop("pressing-token", None)
+        self.assertEqual(result["genre"], "Electronic")
+        self.assertIsNone(result["coverImage"])
+        self.assertIsNone(result["release_date"])
+        self.assertIsNone(result["year_released"])
+        self.assertIn("selected physical pressing", result["status_note"])
 
 
 class DeezerMusicDataTests(unittest.TestCase):

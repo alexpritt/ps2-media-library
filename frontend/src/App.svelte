@@ -419,6 +419,7 @@
   let launchboxTitleSuggestionsRequestId = 0;
   let titleSuggestionsError = '';
   let titleSuggestionIndex = -1;
+  let adminLookupRevision = 0;
   let musicFetchBusy = false;
   let musicFetchError = '';
   let musicAlbumSuggestions: Array<{ title: string; artist: string; album_id: number; cover: string }> = [];
@@ -1454,7 +1455,7 @@
   function switchLibraryView(nextView: LibraryView) {
     if (libraryView === nextView) return;
     libraryView = nextView;
-    page = 0;
+    resetLibraryPage();
     librarySearch = '';
     librarySearchOpen = false;
     libraryPlayersFilter = null;
@@ -1643,7 +1644,8 @@
     };
   }
 
-  async function saveWishlistMediaItem(kind: 'games' | 'music') {
+  async function saveWishlistMediaItem(kind: 'games' | 'music', continueAdding = false) {
+    const wasCreating = wishlistCreating;
     const isEditingExisting = Boolean(wishlistEditingId) && !wishlistCreating;
     const nextItem = createWishlistMediaPayload(kind);
     let conflict = false;
@@ -1670,13 +1672,18 @@
     }
     wishlistEditingId = null;
     adminMessage = conflict ? 'Change saved for conflict review.' : isEditingExisting ? 'Wish list item updated.' : 'Wish list item added.';
-    resetAdminForm(kind === 'music' ? 'Music' : 'Games');
+    if (continueAdding && wasCreating) {
+      startNewAdminMediaItem();
+      adminMessage = 'Wish list item added. Ready for another.';
+    } else {
+      resetAdminForm(kind === 'music' ? 'Music' : 'Games');
+    }
     if (libraryView === 'wishlist') {
       void loadMedia(category, selectedConsole);
     }
   }
 
-  async function saveWishlistConsoleItem() {
+  async function saveWishlistConsoleItem(continueAdding = false) {
     const name = wishlistSystemForm.name.trim();
     if (!name) {
       adminError = 'System name is required.';
@@ -1698,10 +1705,19 @@
     const result = await changeConsoleWishlist(base, nextItem);
     wishlistEditingId = null;
     resetWishlistSystemForm();
-    adminMessage = result === 'conflict' ? 'Change saved for conflict review.' : 'Console wish list item saved.';
+    if (continueAdding && wishlistCreating) {
+      wishlistCreating = true;
+      wishlistEditingId = 'new';
+      adminMessage = result === 'conflict'
+        ? 'Change saved for conflict review. Ready for another.'
+        : 'Console wish list item saved. Ready for another.';
+      void focusAdminField('wishlist-console-name');
+    } else {
+      adminMessage = result === 'conflict' ? 'Change saved for conflict review.' : 'Console wish list item saved.';
+    }
   }
 
-  async function saveWishlistItem() {
+  async function saveWishlistItem(continueAdding = false) {
     if (adminBusy) return;
     adminError = '';
     adminMessage = '';
@@ -1709,7 +1725,7 @@
     if (section === 'console') {
       adminBusy = true;
       try {
-        await saveWishlistConsoleItem();
+        await saveWishlistConsoleItem(continueAdding);
       } catch (error) {
         console.error('Could not save console wish list item:', error);
         adminError = unreadableWishlistStorage.console || localWishlistStorageErrors.console || 'Could not save the console wish list item.';
@@ -1737,7 +1753,7 @@
     }
     adminBusy = true;
     try {
-      await saveWishlistMediaItem(isGames ? 'games' : 'music');
+      await saveWishlistMediaItem(isGames ? 'games' : 'music', continueAdding);
     } catch (error) {
       const message = isGames
         ? unreadableWishlistStorage.games || gameWishlistStorageError
@@ -2565,6 +2581,11 @@
   let pageDirection = 0;
   let reducedMotion = false;
 
+  function resetLibraryPage() {
+    page = 0;
+    pageDirection = 0;
+  }
+
   function setPage(nextPage: number) {
     const next = Math.max(0, Math.min(activeStageTotalPages - 1, nextPage));
     if (next === page) return;
@@ -3153,9 +3174,11 @@
       const genre = typeof fetched?.genre === 'string' ? fetched.genre : '';
       const releaseDate = typeof fetched?.release_date === 'string' ? fetched.release_date : '';
       const yearReleased = typeof fetched?.year_released === 'number' && Number.isFinite(fetched.year_released) ? fetched.year_released : null;
+      const notes = typeof fetched?.notes === 'string' ? fetched.notes : '';
       if (genre && (force || isBlankTextValue(next.genre))) next.genre = genre;
       if (releaseDate && (force || isBlankTextValue(next.release_date))) next.release_date = releaseDate;
       if (yearReleased != null && (force || next.year_released == null)) next.year_released = yearReleased;
+      if (notes && isBlankTextValue(next.notes)) next.notes = notes;
     }
     return next;
   }
@@ -3327,6 +3350,9 @@
           updatedCount += 1;
           activityMessage = `Updated (${processed + 1}/${total}).`;
         }
+        if (response.ok && typeof payload?.status_note === 'string' && payload.status_note.trim()) {
+          activityMessage += ` ${payload.status_note.trim()}`;
+        }
       } catch {
         if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
         errors += 1;
@@ -3406,6 +3432,9 @@
                 persistGameWishlist(new Map([[item.wishlistId, item]]));
                 activityMessage = `Updated (${processed + 1}/${total}).`;
               }
+              if (typeof payload?.status_note === 'string' && payload.status_note.trim()) {
+                activityMessage += ` ${payload.status_note.trim()}`;
+              }
             } else {
               errors += 1;
               const message = payload?.detail || `Could not fetch ${spec.label} for ${item.title} wish list entry.`;
@@ -3414,10 +3443,16 @@
               activityMessage = message;
             }
           } else {
-            const response = await fetch(apiPath(spec.mode === 'price' ? '/api/pricing/music-data' : '/api/deezer/music-data'), {
+            const response = await fetch(apiPath(spec.mode === 'price' ? '/api/pricing/music-data' : '/api/fetch-tools/music-preview'), {
               method: 'POST',
               headers: mediaHeaders(),
-              body: JSON.stringify({ title: item.title, artist: item.artist ?? '' }),
+              body: JSON.stringify({
+                title: item.title, artist: item.artist ?? '', notes: item.notes,
+                ...(spec.mode === 'price' ? {} : {
+                  mode: spec.mode, force: includePopulated, genre: item.genre, cover_image: item.cover_image,
+                  release_date: item.release_date, year_released: item.year_released,
+                }),
+              }),
             });
             if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
             if (response.status === 401) {
@@ -3446,6 +3481,9 @@
                   if (JSON.stringify(selectedWishlistItem) === JSON.stringify(item)) selectedWishlistItem = nextItem;
                   activityMessage = `Updated (${processed + 1}/${total}).`;
                 }
+              }
+              if (activityStatus !== 'error' && typeof payload?.status_note === 'string' && payload.status_note.trim()) {
+                activityMessage += ` ${payload.status_note.trim()}`;
               }
             } else {
               errors += 1;
@@ -3571,6 +3609,7 @@
             category: selectedWishlistItem.category,
             platform: selectedWishlistItem.platform,
             artist: selectedWishlistItem.artist,
+            notes: selectedWishlistItem.notes,
           })
           : undefined,
       });
@@ -3917,7 +3956,7 @@
     librarySearchOpen = true;
     playersDropdownOpen = false;
     starDropdownOpen = false;
-    page = 0;
+    resetLibraryPage();
     closeDetails();
   }
 
@@ -4037,11 +4076,11 @@
   }
 
   function adminArtPickerSource(): ArtPickerSource {
-    return libraryAdminTab === 'music' ? 'music' : 'launchbox';
+    return adminForm.category === 'Music' ? 'music' : 'launchbox';
   }
 
   function adminArtPickerLabel(field: GameArtField) {
-    if (libraryAdminTab === 'music' && field === 'cover_image') return 'Album Art';
+    if (adminForm.category === 'Music' && field === 'cover_image') return 'Album Art';
     return adminArtLabel(field);
   }
 
@@ -4686,6 +4725,8 @@
       return;
     }
 
+    const lookupRevision = adminLookupRevision;
+    const lookupDraft = JSON.stringify(adminForm);
     launchboxFetchBusy = true;
     try {
       const title = (adminForm.title ?? '').trim();
@@ -4723,6 +4764,10 @@
           }
 
           const nextData = await nextResponse.json().catch(() => null);
+          if (lookupRevision !== adminLookupRevision || JSON.stringify(adminForm) !== lookupDraft) {
+            launchboxFetchError = 'The form changed during lookup; fetched data was not applied.';
+            return;
+          }
           response = nextResponse;
           data = nextData;
 
@@ -4832,6 +4877,7 @@
   const LAUNCHBOX_TITLE_BLUR_CLOSE_DELAY_MS = 150;
 
   function handleAdminTitleInput() {
+    adminLookupRevision += 1;
     const gameRequestId = ++launchboxTitleSuggestionsRequestId;
     const musicRequestId = ++musicAlbumSuggestionsRequestId;
     closeLaunchboxTitleSuggestions();
@@ -4954,6 +5000,8 @@
       return;
     }
 
+    const lookupRevision = adminLookupRevision;
+    const lookupDraft = JSON.stringify(adminForm);
     musicFetchBusy = true;
     try {
       const title = (adminForm.title ?? '').trim();
@@ -4965,6 +5013,7 @@
           title,
           artist,
           album_id: albumIdOverride ?? null,
+          ...(adminForm.notes ? { notes: adminForm.notes } : {}),
         }),
       });
 
@@ -4976,6 +5025,10 @@
       }
 
       const data = await response.json().catch(() => null);
+      if (lookupRevision !== adminLookupRevision || JSON.stringify(adminForm) !== lookupDraft) {
+        musicFetchError = 'The form changed during lookup; fetched data was not applied.';
+        return;
+      }
       if (!response.ok) {
         musicFetchError = data?.detail || `Deezer request failed (${response.status}).`;
         if (response.status === 409 && title) {
@@ -5151,7 +5204,7 @@
     category = null;
     selectedConsole = null;
     selectedItem = null;
-    page = 0;
+    resetLibraryPage();
     bootStartAt = 0;
     bootResumeAtSix = true;
     bootRevealAt = 9;
@@ -5201,6 +5254,7 @@
     category = next.category;
     selectedConsole = next.console;
     selectedItem = next.itemId ? allMedia.find((item) => item.id === next.itemId) ?? null : null;
+    pageDirection = 0;
     page = next.page;
     bootTextVisible = stage !== 'boot';
     if (stage !== 'boot') {
@@ -5261,7 +5315,7 @@
         ? [...musicWishlist]
         : gameWishlist.filter((item) => item.platform === nextConsole);
       libraryLoading = false;
-      page = 0;
+      resetLibraryPage();
       librarySearch = '';
       librarySearchOpen = false;
       libraryPlayersFilter = null;
@@ -5286,7 +5340,7 @@
       media = applyLocalStarRatingOverrides(data);
       libraryLoading = false;
       if (resetPage) {
-        page = 0;
+        resetLibraryPage();
         librarySearch = '';
         librarySearchOpen = false;
         libraryPlayersFilter = null;
@@ -5634,6 +5688,16 @@
   }
 
   function resetAdminForm(category: Category = libraryAdminTab === 'music' ? 'Music' : 'Games') {
+    adminLookupRevision += 1;
+    launchboxTitleSuggestionsRequestId += 1;
+    musicAlbumSuggestionsRequestId += 1;
+    if (launchboxTitleSuggestionsTimer) clearTimeout(launchboxTitleSuggestionsTimer);
+    if (musicAlbumSuggestionsTimer) clearTimeout(musicAlbumSuggestionsTimer);
+    closeLaunchboxTitleSuggestions();
+    closeMusicAlbumSuggestions();
+    launchboxTitleSuggestionsBusy = musicAlbumSuggestionsBusy = false;
+    titleSuggestionsError = '';
+    titleSuggestionIndex = -1;
     adminEditingId = null;
     adminContextItem = null;
     adminPublisherChoice = '';
@@ -5642,6 +5706,37 @@
     launchboxManualUrl = '';
     adminForm = emptyAdminForm(category);
     wishlistEditingId = null;
+  }
+
+  async function focusAdminField(id: string) {
+    await tick();
+    document.getElementById(id)?.focus();
+  }
+
+  function focusAdminTitle() {
+    void focusAdminField('admin-item-title');
+  }
+
+  function startNewAdminMediaItem() {
+    const category: Category = libraryAdminTab === 'wishlists'
+      ? wishlistAdminSection === 'music' ? 'Music' : 'Games'
+      : libraryAdminTab === 'music' ? 'Music' : 'Games';
+    resetAdminForm(category);
+    adminForm = {
+      ...adminForm,
+      platform: category === 'Games' ? selectedConsole ?? 'PlayStation 2' : '',
+    };
+    wishlistCreating = libraryAdminTab === 'wishlists';
+    if (wishlistCreating) {
+      wishlistEditingId = 'new';
+    } else {
+      adminEditingId = -1;
+    }
+    adminError = '';
+    adminMessage = '';
+    launchboxFetchError = '';
+    musicFetchError = '';
+    void focusAdminTitle();
   }
 
   function loadSystemsFromStorage() {
@@ -5806,6 +5901,7 @@
         newSystemName = '';
         newSystemIcon = '';
         newSystemCaseType = '';
+        void focusAdminField('new-system-name');
       } else {
         const error = await response.json();
         systemError = error.detail || 'Failed to add system';
@@ -6172,20 +6268,11 @@
       resetWishlistSystemForm();
       wishlistEditingId = 'new';
       wishlistCreating = true;
+      void focusAdminField('wishlist-console-name');
       return;
     }
 
-    resetAdminForm(category === 'Music' ? 'Music' : 'Games');
-    adminForm = {
-      ...adminForm,
-      platform: category === 'Music' ? '' : (selectedConsole ?? 'PlayStation 2'),
-    };
-    if (libraryAdminTab === 'wishlists') {
-      wishlistEditingId = 'new';
-      wishlistCreating = true;
-    } else {
-      adminEditingId = -1;
-    }
+    startNewAdminMediaItem();
   }
 
   function toggleAdminPanel() {
@@ -6222,6 +6309,9 @@
     }
 
     resetAdminForm(tab === 'music' ? 'Music' : 'Games');
+    if (mode === 'systems') {
+      void focusAdminField('new-system-name');
+    }
   }
 
     function backToAdminHub() {
@@ -6322,7 +6412,7 @@
     resetAdminForm();
   }
 
-  async function saveAdminItem() {
+  async function saveAdminItem(continueAdding = false) {
     if (libraryAdminTab === 'wishlists') {
       await saveWishlistItem();
       return;
@@ -6382,6 +6472,7 @@
       const savedItem = await response.json().catch(() => null);
       adminMessage = adminForm.id ? 'Item updated.' : 'Item added.';
       const wasDetailsEdit = detailsEditMode;
+      const wasCreating = adminEditingId === -1;
       const savedId = adminForm.id;
       resetAdminForm();
       detailsEditMode = false;
@@ -6392,6 +6483,10 @@
         }
       }
       await Promise.all([loadAllMedia(), loadMedia()]);
+      if (continueAdding && wasCreating && !wasDetailsEdit) {
+        startNewAdminMediaItem();
+        adminMessage = 'Item added. Ready for another.';
+      }
       if (wasDetailsEdit) {
         adminOpen = false;
         if (savedId !== null) {
@@ -6602,6 +6697,9 @@
     if (!state) return;
 
     const previousStage = stage;
+    const sameLibrary = stage === 'library' && state.stage === 'library'
+      && category === state.category && selectedConsole === state.console;
+    pageDirection = sameLibrary ? Math.sign(state.page - page) : 0;
     stage = state.stage;
     category = state.category;
     selectedConsole = state.console;
@@ -6618,7 +6716,7 @@
     launchItemId = null;
     bootTextVisible = stage !== 'boot';
 
-    if (stage === 'library') {
+    if (stage === 'library' && !sameLibrary) {
       void loadMedia(state.category, state.console, false);
     }
 
@@ -6640,11 +6738,360 @@
   }
 </script>
 
+{#snippet adminTitleField()}
+  <div class="form-field admin-title-autocomplete">
+    <label for="admin-item-title">Title</label>
+    <input
+      id="admin-item-title"
+      type="text"
+      bind:value={adminForm.title}
+      placeholder="Title"
+      required
+      autocomplete="off"
+      role="combobox"
+      aria-autocomplete="list"
+      aria-expanded={launchboxTitleSuggestionsOpen || musicAlbumSuggestionsOpen}
+      aria-controls={launchboxTitleSuggestionsOpen ? 'game-title-results' : musicAlbumSuggestionsOpen ? 'music-title-results' : undefined}
+      aria-activedescendant={titleSuggestionIndex >= 0 && (launchboxTitleSuggestionsOpen || musicAlbumSuggestionsOpen) ? `${launchboxTitleSuggestionsOpen ? 'game' : 'music'}-title-option-${titleSuggestionIndex}` : undefined}
+      on:input={handleAdminTitleInput}
+      on:keydown={handleTitleSearchKeydown}
+      on:focus={handleAdminTitleFocus}
+      on:blur={handleAdminTitleBlur}
+    />
+    {#if launchboxTitleSuggestionsBusy || musicAlbumSuggestionsBusy}<p role="status">Searching titles…</p>{/if}
+    {#if titleSuggestionsError}<p role="alert">{titleSuggestionsError}</p>{/if}
+    {#if launchboxTitleSuggestionsOpen && (launchboxTitleSuggestions.length > 0 || launchboxTitleSuggestionsBusy)}
+      <ul id="game-title-results" class="admin-title-suggestions" role="listbox" aria-label="Game title results">
+        {#if launchboxTitleSuggestionsBusy}
+          <li class="admin-title-suggestion admin-title-suggestion--status">Searching LaunchBox...</li>
+        {:else}
+          {#each launchboxTitleSuggestions as suggestion, index}
+            <li>
+              <button
+                type="button"
+                class="admin-title-suggestion"
+                class:active={titleSuggestionIndex === index}
+                id={`game-title-option-${index}`}
+                role="option"
+                aria-selected={titleSuggestionIndex === index}
+                on:click={() => selectLaunchboxTitleSuggestion(suggestion)}
+              >
+                <span class="admin-title-suggestion-title">{suggestion.title}</span>
+                {#if suggestion.platform}
+                  <span class="admin-title-suggestion-platform">{suggestion.platform}</span>
+                {/if}
+              </button>
+            </li>
+          {/each}
+        {/if}
+      </ul>
+    {/if}
+    {#if musicAlbumSuggestionsOpen && (musicAlbumSuggestions.length > 0 || musicAlbumSuggestionsBusy)}
+      <ul id="music-title-results" class="admin-title-suggestions" role="listbox" aria-label="Album title results">
+        {#if musicAlbumSuggestionsBusy}
+          <li class="admin-title-suggestion admin-title-suggestion--status">Searching Deezer...</li>
+        {:else}
+          {#each musicAlbumSuggestions as suggestion, index}
+            <li>
+              <button
+                type="button"
+                class="admin-title-suggestion"
+                class:active={titleSuggestionIndex === index}
+                id={`music-title-option-${index}`}
+                role="option"
+                aria-selected={titleSuggestionIndex === index}
+                on:click={() => selectMusicAlbumSuggestion(suggestion)}
+              >
+                <span class="admin-title-suggestion-title">{suggestion.title}</span>
+                {#if suggestion.artist}
+                  <span class="admin-title-suggestion-platform">{suggestion.artist}</span>
+                {/if}
+              </button>
+            </li>
+          {/each}
+        {/if}
+      </ul>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet adminLoadedArtFields()}
+  {#if adminForm.category === 'Games'}
+    <section class="admin-loaded-art" aria-label="Loaded Art">
+      <p class="admin-loaded-art-title">Loaded Art</p>
+      <div class="admin-loaded-art-grid">
+        {#each [
+          { field: 'cover_image' as GameArtField, inputId: 'cover-art', label: 'Box Art', empty: 'No box art loaded', choose: 'Choose box art from available sources' },
+          { field: 'disc_image' as GameArtField, inputId: 'disc-art', label: 'Disc/Cart Art', empty: 'No disc/cart art loaded', choose: 'Choose disc or cart art from available sources' },
+          { field: 'spine_image' as GameArtField, inputId: 'spine-art', label: 'Spine Art', empty: 'No spine art loaded', choose: 'Choose spine art from available sources' },
+        ] as art}
+          <div class="admin-loaded-art-item">
+            <div class="admin-loaded-art-item-header">
+              <span>{art.label}</span>
+              <div class="admin-art-item-actions">
+                <label for={`admin-upload-${art.inputId}`} class="admin-art-upload-button">Upload</label>
+                <button type="button" class="admin-art-delete-button" on:click={() => clearAdminArtField(art.field)} disabled={!adminForm[art.field]}>Delete</button>
+              </div>
+              <input
+                id={`admin-upload-${art.inputId}`}
+                class="admin-art-upload-input"
+                type="file"
+                accept="image/*"
+                on:change={(event) => handleGameArtUpload(event, art.field)}
+              />
+            </div>
+            <div class="admin-loaded-art-media">
+              <button type="button" class="admin-loaded-art-preview" class:admin-loaded-art-preview--empty={!adminForm[art.field]} on:click={() => openLaunchboxArtPicker(art.field)} aria-label={art.choose}>
+                {#if adminForm[art.field]}
+                  <img src={adminForm[art.field]} alt={`Fetched ${art.label.toLowerCase()}`} />
+                {:else}
+                  <div class="admin-loaded-art-empty">{art.empty}</div>
+                {/if}
+              </button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    </section>
+  {:else}
+    <section class="admin-loaded-art" aria-label="Loaded Album Art">
+      <p class="admin-loaded-art-title">Loaded Art</p>
+      <div class="admin-loaded-art-grid">
+        <div class="admin-loaded-art-item">
+          <div class="admin-loaded-art-item-header">
+            <span>Album Art</span>
+            <div class="admin-art-item-actions">
+              <label for="admin-upload-album-art" class="admin-art-upload-button">Upload</label>
+              <button type="button" class="admin-art-delete-button" on:click={() => clearAdminArtField('cover_image')} disabled={!adminForm.cover_image}>Delete</button>
+            </div>
+            <input id="admin-upload-album-art" class="admin-art-upload-input" type="file" accept="image/*" on:change={(event) => handleGameArtUpload(event, 'cover_image')} />
+          </div>
+          <div class="admin-loaded-art-media">
+            <button type="button" class="admin-loaded-art-preview" class:admin-loaded-art-preview--empty={!adminForm.cover_image} on:click={() => openLaunchboxArtPicker('cover_image')} aria-label="Choose album art from Discogs and Deezer">
+              {#if adminForm.cover_image}
+                <img src={adminForm.cover_image} alt="Fetched album art" />
+              {:else}
+                <div class="admin-loaded-art-empty">No album art loaded</div>
+              {/if}
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+  {/if}
+{/snippet}
+
+{#snippet adminMetadataFields()}
+  {#if adminForm.category === 'Games'}
+    <div class="form-field">
+      <label for="admin-platform">Platform</label>
+      <select id="admin-platform" bind:value={adminForm.platform} on:change={handleAdminTitleInput} required>
+        <option value="">Select console</option>
+        {#each adminConsoleOptions as consoleName}
+          <option value={consoleName}>{consoleName}</option>
+        {/each}
+      </select>
+    </div>
+    <button
+      type="button"
+      class="launchbox-fetch-button"
+      class:pulse={canFetchLaunchBoxGameData() && !launchboxFetchBusy}
+      disabled={launchboxFetchBusy}
+      on:click={fetchLaunchBoxGameData}
+    >
+      {launchboxFetchBusy ? 'Fetching Game Data...' : 'Fetch Game Data'}
+    </button>
+    <div class="form-field">
+      <label for="admin-launchbox-url">Manual Fetch - LaunchBox Link (Optional)</label>
+      <div class="launchbox-url-fetch-row">
+        <input
+          id="admin-launchbox-url"
+          type="url"
+          bind:value={launchboxManualUrl}
+          placeholder="https://gamesdb.launchbox-app.com/games/details/..."
+        />
+        <button
+          type="button"
+          class="launchbox-fetch-button"
+          disabled={launchboxFetchBusy}
+          on:click={fetchLaunchBoxGameDataFromUrl}
+        >
+          {launchboxFetchBusy ? 'Fetching...' : 'Fetch'}
+        </button>
+      </div>
+    </div>
+    {#if launchboxFetchError}
+      <p class="admin-error launchbox-fetch-error">{launchboxFetchError}</p>
+    {/if}
+    <div class="admin-field-group">
+      <label class="admin-field-label" for="admin-publishers">Publisher(s)</label>
+      <div class="admin-chip-row">
+        <select id="admin-publishers" bind:value={adminPublisherChoice} on:change={() => {
+          if (adminPublisherChoice) {
+            updateAdminSelection('publishers', adminPublisherChoice, 'add');
+            adminPublisherChoice = '';
+          }
+        }}>
+          <option value="">Select publisher</option>
+          {#each adminPublisherOptions as publisherName}
+            <option value={publisherName} disabled={adminForm.publishers.includes(publisherName)}>{publisherName}</option>
+          {/each}
+        </select>
+      </div>
+      {#if adminForm.publishers.length}
+        <div class="admin-chip-list">
+          {#each adminForm.publishers as publisherName}
+            <button type="button" class="admin-chip" on:click={() => updateAdminSelection('publishers', publisherName, 'remove')}>
+              {publisherName}
+              <span aria-hidden="true">×</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+    <div class="admin-field-group">
+      <label class="admin-field-label" for="admin-game-genres">Genre(s)</label>
+      <div class="admin-chip-row">
+        <select id="admin-game-genres" bind:value={adminGameGenreChoice} on:change={() => {
+          if (adminGameGenreChoice) {
+            updateAdminSelection('gameGenres', adminGameGenreChoice, 'add');
+            adminGameGenreChoice = '';
+          }
+        }}>
+          <option value="">Select genre</option>
+          {#each adminGameGenreOptions as genreName}
+            <option value={genreName} disabled={adminForm.gameGenres.includes(genreName)}>{genreName}</option>
+          {/each}
+        </select>
+      </div>
+      {#if adminForm.gameGenres.length}
+        <div class="admin-chip-list">
+          {#each adminForm.gameGenres as genreName}
+            <button type="button" class="admin-chip" on:click={() => updateAdminSelection('gameGenres', genreName, 'remove')}>
+              {genreName}
+              <span aria-hidden="true">×</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+    <div class="form-field">
+      <label for="admin-release-date">Release Date</label>
+      <input id="admin-release-date" type="date" bind:value={adminForm.release_date} placeholder="Release date" />
+    </div>
+    <div class="form-field">
+      <label for="admin-players">Players</label>
+      <select id="admin-players" bind:value={adminForm.players}>
+        <option value="">Number of players</option>
+        {#each adminPlayerOptions as playerCount}
+          <option value={String(playerCount)}>{playerCount}</option>
+        {/each}
+      </select>
+    </div>
+    <div class="form-field">
+      <label for="admin-cooperative">Cooperative</label>
+      <select id="admin-cooperative" bind:value={adminForm.cooperative}>
+        {#each cooperativeOptions as cooperativeOption}
+          <option value={cooperativeOption}>{cooperativeOption}</option>
+        {/each}
+      </select>
+    </div>
+    <div class="form-field">
+      <label for="admin-rating">Rating</label>
+      <select id="admin-rating" bind:value={adminForm.rating}>
+        {#each gameRatingOptions as ratingOption}
+          <option value={ratingOption}>{ratingOption}</option>
+        {/each}
+      </select>
+    </div>
+    <div class="form-field">
+      <span class="star-field-label">Star Rating</span>
+      <div class="star-picker" role="group" aria-label="Star rating out of 5">
+        {#each [1, 2, 3, 4, 5] as n}
+          <button
+            type="button"
+            class="star-btn"
+            class:filled={adminForm.starRating !== null && n <= adminForm.starRating}
+            aria-label="{n} star{n !== 1 ? 's' : ''}"
+            on:click={() => { adminForm = { ...adminForm, starRating: adminForm.starRating === n ? null : n }; }}
+          >★</button>
+        {/each}
+        {#if adminForm.starRating !== null}
+          <button type="button" class="star-clear" on:click={() => { adminForm = { ...adminForm, starRating: null }; }} aria-label="Clear star rating">×</button>
+        {/if}
+      </div>
+      <p class="star-picker-preview" aria-live="polite">
+        {starDisplay(adminForm.starRating)}{adminForm.starRating !== null ? ` (${adminForm.starRating}/5)` : ''}
+      </p>
+    </div>
+  {:else}
+    <div class="form-field">
+      <label for="admin-artist">Artist</label>
+      <input id="admin-artist" type="text" bind:value={adminForm.artist} on:input={handleAdminTitleInput} placeholder="Artist" />
+    </div>
+    <MusicReleasePicker
+      title={adminForm.title} artist={adminForm.artist} notes={adminForm.notes}
+      searchUrl={apiPath('/api/music/releases/search')} dataUrl={apiPath('/api/music/releases/data')}
+      headers={mediaHeaders()} apply={applyMusicReleaseData}
+    />
+    <button
+      type="button"
+      class="launchbox-fetch-button"
+      class:pulse={canFetchMusicAlbumData() && !musicFetchBusy}
+      disabled={musicFetchBusy}
+      on:click={() => fetchMusicAlbumData()}
+    >
+      {musicFetchBusy ? 'Fetching Music Data...' : 'Fetch Music Data'}
+    </button>
+    {#if musicFetchError}
+      <p class="admin-error launchbox-fetch-error">{musicFetchError}</p>
+    {/if}
+    <div class="form-field">
+      <label for="admin-music-genre">Genre</label>
+      <select id="admin-music-genre" bind:value={adminMusicGenreChoice} required on:change={() => { adminForm = { ...adminForm, musicGenre: adminMusicGenreChoice }; }}>
+        <option value="">Select genre</option>
+        {#each adminMusicGenreOptions as genreName}
+          <option value={genreName}>{genreName}</option>
+        {/each}
+      </select>
+    </div>
+    <div class="form-field">
+      <label for="admin-music-release-date">Release Date</label>
+      <input id="admin-music-release-date" type="date" bind:value={adminForm.release_date} placeholder="Release date" />
+    </div>
+    <div class="form-field">
+      <span class="star-field-label">Star Rating</span>
+      <div class="star-picker" role="group" aria-label="Album star rating out of 5">
+        {#each [1, 2, 3, 4, 5] as n}
+          <button
+            type="button"
+            class="star-btn"
+            class:filled={adminForm.starRating !== null && n <= adminForm.starRating}
+            aria-label="{n} star{n !== 1 ? 's' : ''}"
+            on:click={() => { adminForm = { ...adminForm, starRating: adminForm.starRating === n ? null : n }; }}
+          >★</button>
+        {/each}
+        {#if adminForm.starRating !== null}
+          <button type="button" class="star-clear" on:click={() => { adminForm = { ...adminForm, starRating: null }; }} aria-label="Clear star rating">×</button>
+        {/if}
+      </div>
+      <p class="star-picker-preview" aria-live="polite">
+        {starDisplay(adminForm.starRating)}{adminForm.starRating !== null ? ` (${adminForm.starRating}/5)` : ''}
+      </p>
+    </div>
+  {/if}
+  <div class="form-field">
+    <label for="admin-notes">Overview</label>
+    <textarea id="admin-notes" bind:value={adminForm.notes} rows="3" placeholder="Overview"></textarea>
+  </div>
+{/snippet}
+
 <svelte:window bind:innerWidth={viewportWidth} />
 
 {#if stage === 'boot'}
   <div
     class="boot-screen"
+    transition:fade={{ duration: reducedMotion ? 0 : 280, easing: cubicOut }}
     role="button"
     tabindex="0"
     aria-label={isMobile ? 'Double tap to toggle boot audio' : 'Press M to toggle boot audio'}
@@ -6788,6 +7235,7 @@
     class="ps2-screen"
     class:transitioning={isTransitioning}
     class:dark-mode={darkModeEnabled && (stage === 'console' || stage === 'library' || stage === 'details')}
+    transition:fade={{ duration: reducedMotion ? 0 : 280, easing: cubicOut }}
   >
     <div class="screen-fog"></div>
     {#if transitionOverlay}
@@ -6795,7 +7243,7 @@
     {/if}
 
     {#if stage === 'console'}
-      <section class="console-screen">
+      <section class="console-screen" transition:fade={{ duration: reducedMotion ? 0 : 280, easing: cubicOut }}>
         <div class="console-hud" class:hovering-console-header={hoveredConsole !== null}>
           <div class="library-hud-left console-header-shell">
             <img src={SITE_LOGO_SRC} alt="The Avenoir Collection" class="site-brand-logo site-brand-logo--header" draggable="false" />
@@ -6954,7 +7402,7 @@
     {/if}
 
     {#if stage === 'library' || stage === 'details'}
-      <section class="library-screen">
+      <section class="library-screen" transition:fade={{ duration: reducedMotion ? 0 : 280, easing: cubicOut }}>
         <div class="library-hud">
           <div class="library-hud-left">
             <img src={SITE_LOGO_SRC} alt="The Avenoir Collection" class="site-brand-logo site-brand-logo--header" draggable="false" />
@@ -7026,14 +7474,14 @@
                     <button
                       type="button"
                       class:selected={libraryPlayersFilter === null}
-                      on:click={() => { libraryPlayersFilter = null; playersDropdownOpen = false; page = 0; }}
+                      on:click={() => { libraryPlayersFilter = null; playersDropdownOpen = false; resetLibraryPage(); }}
                       role="menuitem"
                     >All</button>
                     {#each availablePlayerCounts as count}
                       <button
                         type="button"
                         class:selected={libraryPlayersFilter === count}
-                        on:click={() => { libraryPlayersFilter = count; playersDropdownOpen = false; page = 0; }}
+                        on:click={() => { libraryPlayersFilter = count; playersDropdownOpen = false; resetLibraryPage(); }}
                         role="menuitem"
                       >{count}+ players</button>
                     {/each}
@@ -7065,14 +7513,14 @@
                   <button
                     type="button"
                     class:selected={libraryStarFilter === null}
-                    on:click={() => { libraryStarFilter = null; starDropdownOpen = false; page = 0; }}
+                    on:click={() => { libraryStarFilter = null; starDropdownOpen = false; resetLibraryPage(); }}
                     role="menuitem"
                   >All Ratings</button>
                   {#each [1, 2, 3, 4, 5] as n}
                     <button
                       type="button"
                       class:selected={libraryStarFilter === n}
-                      on:click={() => { libraryStarFilter = n; starDropdownOpen = false; page = 0; }}
+                      on:click={() => { libraryStarFilter = n; starDropdownOpen = false; resetLibraryPage(); }}
                       role="menuitem"
                     >{n}★+</button>
                   {/each}
@@ -7100,7 +7548,7 @@
                 class:is-open={librarySearchOpen}
                 placeholder="Search title, genre, year..."
                 bind:value={librarySearch}
-                on:input={() => (page = 0)}
+                on:input={resetLibraryPage}
                 on:blur={collapseSearchIfEmpty}
                 on:keydown={(event) => {
                   if (event.key === 'Escape') {
@@ -7788,10 +8236,15 @@
     {#if isAdmin}
       <div class="admin-toolbar">
         {#if stage === 'console'}
+          {#if libraryView === 'wishlist'}
+            <button type="button" on:click={startAddItem} transition:fade={{ duration: 320, easing: cubicOut }}>Add Console to Wish List</button>
+          {/if}
           <button type="button" on:click={() => openAdminMode('systems')} transition:fade={{ duration: 320, easing: cubicOut }}>Manage Systems</button>
         {/if}
         {#if stage === 'library'}
-          <button type="button" on:click={startAddItem} transition:fade={{ duration: 320, easing: cubicOut }}>Add {category === 'Music' ? 'Album' : 'Game'}</button>
+          <button type="button" on:click={startAddItem} transition:fade={{ duration: 320, easing: cubicOut }}>
+            Add {category === 'Music' ? 'Album' : 'Game'}{libraryView === 'wishlist' ? ' to Wish List' : ''}
+          </button>
         {/if}
       </div>
     {/if}
@@ -8380,7 +8833,7 @@
             <!-- Library Editor (Right) -->
             <div class="admin-form-pane">
               {#if libraryAdminTab === 'wishlists' && wishlistAdminSection === 'console' && wishlistEditingId !== null}
-                <form class="admin-form" on:submit|preventDefault={saveWishlistItem} novalidate>
+                <form class="admin-form" on:submit|preventDefault={() => saveWishlistItem()} novalidate>
                   <h3>{wishlistSystemForm.name || 'Edit Console Wish List Item'}</h3>
                   <div class="form-field">
                     <label for="wishlist-console-name">System Name</label>
@@ -8409,6 +8862,9 @@
                   </div>
                   <div class="form-actions">
                     <button type="submit" disabled={adminBusy}>Save Wish List Item</button>
+                    {#if wishlistCreating}
+                      <button type="button" class="ghost" disabled={adminBusy} on:click={() => saveWishlistItem(true)}>Save &amp; Add Another</button>
+                    {/if}
                     <button type="button" on:click={resetWishlistSystemForm}>Clear</button>
                   </div>
                   {#if adminError}
@@ -8419,400 +8875,16 @@
                   {/if}
                 </form>
               {:else if libraryAdminTab === 'wishlists' && wishlistAdminSection !== 'console' && wishlistEditingId !== null}
-                <form class="admin-form" on:submit|preventDefault={saveWishlistItem} novalidate>
+                <form class="admin-form" on:submit|preventDefault={() => saveWishlistItem()} novalidate>
                   <h3>{adminForm.title || 'Edit Wish List Item'}</h3>
-                  {#if wishlistAdminSection === 'games'}
-                    <section class="admin-loaded-art" aria-label="Loaded Art">
-                      <p class="admin-loaded-art-title">Loaded Art</p>
-                      <div class="admin-loaded-art-grid">
-                        <div class="admin-loaded-art-item">
-                          <div class="admin-loaded-art-item-header">
-                            <span>Box Art</span>
-                            <div class="admin-art-item-actions">
-                              <label for="admin-upload-cover-art" class="admin-art-upload-button">Upload</label>
-                              <button type="button" class="admin-art-delete-button" on:click={() => clearAdminArtField('cover_image')} disabled={!adminForm.cover_image}>Delete</button>
-                            </div>
-                            <input
-                              id="admin-upload-cover-art"
-                              class="admin-art-upload-input"
-                              type="file"
-                              accept="image/*"
-                              on:change={(e) => handleGameArtUpload(e, 'cover_image')}
-                            />
-                          </div>
-                          <div class="admin-loaded-art-media">
-                            <button type="button" class="admin-loaded-art-preview" class:admin-loaded-art-preview--empty={!adminForm.cover_image} on:click={() => openLaunchboxArtPicker('cover_image')} aria-label="Choose box art from available sources">
-                              {#if adminForm.cover_image}
-                                <img src={adminForm.cover_image} alt="Fetched box art" />
-                              {:else}
-                                <div class="admin-loaded-art-empty">No box art loaded</div>
-                              {/if}
-                            </button>
-                          </div>
-                        </div>
-                        <div class="admin-loaded-art-item">
-                          <div class="admin-loaded-art-item-header">
-                            <span>Disc/Cart Art</span>
-                            <div class="admin-art-item-actions">
-                              <label for="admin-upload-disc-art" class="admin-art-upload-button">Upload</label>
-                              <button type="button" class="admin-art-delete-button" on:click={() => clearAdminArtField('disc_image')} disabled={!adminForm.disc_image}>Delete</button>
-                            </div>
-                            <input
-                              id="admin-upload-disc-art"
-                              class="admin-art-upload-input"
-                              type="file"
-                              accept="image/*"
-                              on:change={(e) => handleGameArtUpload(e, 'disc_image')}
-                            />
-                          </div>
-                          <div class="admin-loaded-art-media">
-                            <button type="button" class="admin-loaded-art-preview" class:admin-loaded-art-preview--empty={!adminForm.disc_image} on:click={() => openLaunchboxArtPicker('disc_image')} aria-label="Choose disc or cart art from available sources">
-                              {#if adminForm.disc_image}
-                                <img src={adminForm.disc_image} alt="Fetched disc/cart art" />
-                              {:else}
-                                <div class="admin-loaded-art-empty">No disc/cart art loaded</div>
-                              {/if}
-                            </button>
-                          </div>
-                        </div>
-                        <div class="admin-loaded-art-item">
-                          <div class="admin-loaded-art-item-header">
-                            <span>Spine Art</span>
-                            <div class="admin-art-item-actions">
-                              <label for="admin-upload-spine-art" class="admin-art-upload-button">Upload</label>
-                              <button type="button" class="admin-art-delete-button" on:click={() => clearAdminArtField('spine_image')} disabled={!adminForm.spine_image}>Delete</button>
-                            </div>
-                            <input
-                              id="admin-upload-spine-art"
-                              class="admin-art-upload-input"
-                              type="file"
-                              accept="image/*"
-                              on:change={(e) => handleGameArtUpload(e, 'spine_image')}
-                            />
-                          </div>
-                          <div class="admin-loaded-art-media">
-                            <button type="button" class="admin-loaded-art-preview" class:admin-loaded-art-preview--empty={!adminForm.spine_image} on:click={() => openLaunchboxArtPicker('spine_image')} aria-label="Choose spine art from available sources">
-                              {#if adminForm.spine_image}
-                                <img src={adminForm.spine_image} alt="Fetched spine art" />
-                              {:else}
-                                <div class="admin-loaded-art-empty">No spine art loaded</div>
-                              {/if}
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    </section>
-                  {:else}
-                    <section class="admin-loaded-art" aria-label="Loaded Album Art">
-                      <p class="admin-loaded-art-title">Loaded Art</p>
-                      <div class="admin-loaded-art-grid">
-                        <div class="admin-loaded-art-item">
-                          <div class="admin-loaded-art-item-header">
-                            <span>Album Art</span>
-                            <div class="admin-art-item-actions">
-                              <label for="admin-upload-album-art" class="admin-art-upload-button">Upload</label>
-                              <button type="button" class="admin-art-delete-button" on:click={() => clearAdminArtField('cover_image')} disabled={!adminForm.cover_image}>Delete</button>
-                            </div>
-                            <input
-                              id="admin-upload-album-art"
-                              class="admin-art-upload-input"
-                              type="file"
-                              accept="image/*"
-                              on:change={(e) => handleGameArtUpload(e, 'cover_image')}
-                            />
-                          </div>
-                          <div class="admin-loaded-art-media">
-                            <button type="button" class="admin-loaded-art-preview" class:admin-loaded-art-preview--empty={!adminForm.cover_image} on:click={() => openLaunchboxArtPicker('cover_image')} aria-label="Choose album art from Discogs and Deezer">
-                              {#if adminForm.cover_image}
-                                <img src={adminForm.cover_image} alt="Fetched album art" />
-                              {:else}
-                                <div class="admin-loaded-art-empty">No album art loaded</div>
-                              {/if}
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    </section>
-                  {/if}
-                  <div class="form-field admin-title-autocomplete">
-                    <label for="admin-item-title">Title</label>
-                    <input
-                      id="admin-item-title"
-                      type="text"
-                      bind:value={adminForm.title}
-                      placeholder="Title"
-                      required
-                      autocomplete="off"
-                      role="combobox"
-                      aria-autocomplete="list"
-                      aria-expanded={launchboxTitleSuggestionsOpen || musicAlbumSuggestionsOpen}
-                      aria-controls={launchboxTitleSuggestionsOpen ? 'game-title-results' : musicAlbumSuggestionsOpen ? 'music-title-results' : undefined}
-                      aria-activedescendant={titleSuggestionIndex >= 0 && (launchboxTitleSuggestionsOpen || musicAlbumSuggestionsOpen) ? `${launchboxTitleSuggestionsOpen ? 'game' : 'music'}-title-option-${titleSuggestionIndex}` : undefined}
-                      on:input={handleAdminTitleInput}
-                      on:keydown={handleTitleSearchKeydown}
-                      on:focus={handleAdminTitleFocus}
-                      on:blur={handleAdminTitleBlur}
-                    />
-                    {#if launchboxTitleSuggestionsBusy || musicAlbumSuggestionsBusy}<p role="status">Searching titles…</p>{/if}
-                    {#if titleSuggestionsError}<p role="alert">{titleSuggestionsError}</p>{/if}
-                    {#if launchboxTitleSuggestionsOpen && (launchboxTitleSuggestions.length > 0 || launchboxTitleSuggestionsBusy)}
-                      <ul id="game-title-results" class="admin-title-suggestions" role="listbox" aria-label="Game title results">
-                        {#if launchboxTitleSuggestionsBusy}
-                          <li class="admin-title-suggestion admin-title-suggestion--status">Searching LaunchBox...</li>
-                        {:else}
-                          {#each launchboxTitleSuggestions as suggestion, index}
-                            <li>
-                              <button
-                                type="button"
-                                class="admin-title-suggestion"
-                                class:active={titleSuggestionIndex === index}
-                                id={`game-title-option-${index}`}
-                                role="option"
-                                aria-selected={titleSuggestionIndex === index}
-                                on:click={() => selectLaunchboxTitleSuggestion(suggestion)}
-                              >
-                                <span class="admin-title-suggestion-title">{suggestion.title}</span>
-                                {#if suggestion.platform}
-                                  <span class="admin-title-suggestion-platform">{suggestion.platform}</span>
-                                {/if}
-                              </button>
-                            </li>
-                          {/each}
-                        {/if}
-                      </ul>
-                    {/if}
-                    {#if musicAlbumSuggestionsOpen && (musicAlbumSuggestions.length > 0 || musicAlbumSuggestionsBusy)}
-                      <ul id="music-title-results" class="admin-title-suggestions" role="listbox" aria-label="Album title results">
-                        {#if musicAlbumSuggestionsBusy}
-                          <li class="admin-title-suggestion admin-title-suggestion--status">Searching Deezer...</li>
-                        {:else}
-                          {#each musicAlbumSuggestions as suggestion, index}
-                            <li>
-                              <button
-                                type="button"
-                                class="admin-title-suggestion"
-                                class:active={titleSuggestionIndex === index}
-                                id={`music-title-option-${index}`}
-                                role="option"
-                                aria-selected={titleSuggestionIndex === index}
-                                on:click={() => selectMusicAlbumSuggestion(suggestion)}
-                              >
-                                <span class="admin-title-suggestion-title">{suggestion.title}</span>
-                                {#if suggestion.artist}
-                                  <span class="admin-title-suggestion-platform">{suggestion.artist}</span>
-                                {/if}
-                              </button>
-                            </li>
-                          {/each}
-                        {/if}
-                      </ul>
-                    {/if}
-                  </div>
-
-                  {#if wishlistAdminSection === 'games'}
-                    <div class="form-field">
-                      <label for="admin-platform">Platform</label>
-                      <select id="admin-platform" bind:value={adminForm.platform} required>
-                        <option value="">Select console</option>
-                        {#each adminConsoleOptions as consoleName}
-                          <option value={consoleName}>{consoleName}</option>
-                        {/each}
-                      </select>
-                    </div>
-                    <button
-                      type="button"
-                      class="launchbox-fetch-button"
-                      class:pulse={canFetchLaunchBoxGameData() && !launchboxFetchBusy}
-                      disabled={launchboxFetchBusy}
-                      on:click={fetchLaunchBoxGameData}
-                    >
-                      {launchboxFetchBusy ? 'Fetching Game Data...' : 'Fetch Game Data'}
-                    </button>
-                    <div class="form-field">
-                      <label for="admin-launchbox-url">Manual Fetch - LaunchBox Link (Optional)</label>
-                      <div class="launchbox-url-fetch-row">
-                        <input
-                          id="admin-launchbox-url"
-                          type="url"
-                          bind:value={launchboxManualUrl}
-                          placeholder="https://gamesdb.launchbox-app.com/games/details/..."
-                        />
-                        <button
-                          type="button"
-                          class="launchbox-fetch-button"
-                          disabled={launchboxFetchBusy}
-                          on:click={fetchLaunchBoxGameDataFromUrl}
-                        >
-                          {launchboxFetchBusy ? 'Fetching...' : 'Fetch'}
-                        </button>
-                      </div>
-                    </div>
-                    {#if launchboxFetchError}
-                      <p class="admin-error launchbox-fetch-error">{launchboxFetchError}</p>
-                    {/if}
-                    <div class="admin-field-group">
-                      <label class="admin-field-label" for="admin-publishers">Publisher(s)</label>
-                      <div class="admin-chip-row">
-                        <select id="admin-publishers" bind:value={adminPublisherChoice} on:change={() => {
-                          if (adminPublisherChoice) {
-                            updateAdminSelection('publishers', adminPublisherChoice, 'add');
-                            adminPublisherChoice = '';
-                          }
-                        }}>
-                          <option value="">Select publisher</option>
-                          {#each adminPublisherOptions as publisherName}
-                            <option value={publisherName} disabled={adminForm.publishers.includes(publisherName)}>{publisherName}</option>
-                          {/each}
-                        </select>
-                      </div>
-                      {#if adminForm.publishers.length}
-                        <div class="admin-chip-list">
-                          {#each adminForm.publishers as publisherName}
-                            <button type="button" class="admin-chip" on:click={() => updateAdminSelection('publishers', publisherName, 'remove')}>
-                              {publisherName}
-                              <span aria-hidden="true">×</span>
-                            </button>
-                          {/each}
-                        </div>
-                      {/if}
-                    </div>
-                    <div class="admin-field-group">
-                      <label class="admin-field-label" for="admin-game-genres">Genre(s)</label>
-                      <div class="admin-chip-row">
-                        <select id="admin-game-genres" bind:value={adminGameGenreChoice} on:change={() => {
-                          if (adminGameGenreChoice) {
-                            updateAdminSelection('gameGenres', adminGameGenreChoice, 'add');
-                            adminGameGenreChoice = '';
-                          }
-                        }}>
-                          <option value="">Select genre</option>
-                          {#each adminGameGenreOptions as genreName}
-                            <option value={genreName} disabled={adminForm.gameGenres.includes(genreName)}>{genreName}</option>
-                          {/each}
-                        </select>
-                      </div>
-                      {#if adminForm.gameGenres.length}
-                        <div class="admin-chip-list">
-                          {#each adminForm.gameGenres as genreName}
-                            <button type="button" class="admin-chip" on:click={() => updateAdminSelection('gameGenres', genreName, 'remove')}>
-                              {genreName}
-                              <span aria-hidden="true">×</span>
-                            </button>
-                          {/each}
-                        </div>
-                      {/if}
-                    </div>
-                    <div class="form-field">
-                      <label for="admin-release-date">Release Date</label>
-                      <input id="admin-release-date" type="date" bind:value={adminForm.release_date} placeholder="Release date" />
-                    </div>
-                    <div class="form-field">
-                      <label for="admin-players">Players</label>
-                      <select id="admin-players" bind:value={adminForm.players}>
-                        <option value="">Number of players</option>
-                        {#each adminPlayerOptions as playerCount}
-                          <option value={String(playerCount)}>{playerCount}</option>
-                        {/each}
-                      </select>
-                    </div>
-                    <div class="form-field">
-                      <label for="admin-cooperative">Cooperative</label>
-                      <select id="admin-cooperative" bind:value={adminForm.cooperative}>
-                        {#each cooperativeOptions as cooperativeOption}
-                          <option value={cooperativeOption}>{cooperativeOption}</option>
-                        {/each}
-                      </select>
-                    </div>
-                    <div class="form-field">
-                      <label for="admin-rating">Rating</label>
-                      <select id="admin-rating" bind:value={adminForm.rating}>
-                        {#each gameRatingOptions as ratingOption}
-                          <option value={ratingOption}>{ratingOption}</option>
-                        {/each}
-                      </select>
-                    </div>
-                    <div class="form-field">
-                      <span class="star-field-label">Star Rating</span>
-                      <div class="star-picker" role="group" aria-label="Star rating out of 5">
-                        {#each [1, 2, 3, 4, 5] as n}
-                          <button
-                            type="button"
-                            class="star-btn"
-                            class:filled={adminForm.starRating !== null && n <= adminForm.starRating}
-                            aria-label="{n} star{n !== 1 ? 's' : ''}"
-                            on:click={() => { adminForm = { ...adminForm, starRating: adminForm.starRating === n ? null : n }; }}
-                          >★</button>
-                        {/each}
-                        {#if adminForm.starRating !== null}
-                          <button type="button" class="star-clear" on:click={() => { adminForm = { ...adminForm, starRating: null }; }} aria-label="Clear star rating">×</button>
-                        {/if}
-                      </div>
-                      <p class="star-picker-preview" aria-live="polite">
-                        {starDisplay(adminForm.starRating)}{adminForm.starRating !== null ? ` (${adminForm.starRating}/5)` : ''}
-                      </p>
-                    </div>
-                  {:else}
-                    <div class="form-field">
-                      <label for="admin-artist">Artist</label>
-                      <input id="admin-artist" type="text" bind:value={adminForm.artist} placeholder="Artist" />
-                    </div>
-                    <MusicReleasePicker
-                      title={adminForm.title} artist={adminForm.artist}
-                      searchUrl={apiPath('/api/music/releases/search')} dataUrl={apiPath('/api/music/releases/data')}
-                      headers={mediaHeaders()} apply={applyMusicReleaseData}
-                    />
-                    <button
-                      type="button"
-                      class="launchbox-fetch-button"
-                      class:pulse={canFetchMusicAlbumData() && !musicFetchBusy}
-                      disabled={musicFetchBusy}
-                      on:click={() => fetchMusicAlbumData()}
-                    >
-                      {musicFetchBusy ? 'Fetching Music Data...' : 'Fetch Music Data'}
-                    </button>
-                    {#if musicFetchError}
-                      <p class="admin-error launchbox-fetch-error">{musicFetchError}</p>
-                    {/if}
-                    <div class="form-field">
-                      <label for="admin-music-genre">Genre</label>
-                      <select id="admin-music-genre" bind:value={adminMusicGenreChoice} required on:change={() => { adminForm = { ...adminForm, musicGenre: adminMusicGenreChoice }; }}>
-                        <option value="">Select genre</option>
-                        {#each adminMusicGenreOptions as genreName}
-                          <option value={genreName}>{genreName}</option>
-                        {/each}
-                      </select>
-                    </div>
-                    <div class="form-field">
-                      <label for="admin-music-release-date">Release Date</label>
-                      <input id="admin-music-release-date" type="date" bind:value={adminForm.release_date} placeholder="Release date" />
-                    </div>
-                    <div class="form-field">
-                      <span class="star-field-label">Star Rating</span>
-                      <div class="star-picker" role="group" aria-label="Album star rating out of 5">
-                        {#each [1, 2, 3, 4, 5] as n}
-                          <button
-                            type="button"
-                            class="star-btn"
-                            class:filled={adminForm.starRating !== null && n <= adminForm.starRating}
-                            aria-label="{n} star{n !== 1 ? 's' : ''}"
-                            on:click={() => { adminForm = { ...adminForm, starRating: adminForm.starRating === n ? null : n }; }}
-                          >★</button>
-                        {/each}
-                        {#if adminForm.starRating !== null}
-                          <button type="button" class="star-clear" on:click={() => { adminForm = { ...adminForm, starRating: null }; }} aria-label="Clear star rating">×</button>
-                        {/if}
-                      </div>
-                      <p class="star-picker-preview" aria-live="polite">
-                        {starDisplay(adminForm.starRating)}{adminForm.starRating !== null ? ` (${adminForm.starRating}/5)` : ''}
-                      </p>
-                    </div>
-                  {/if}
-                  <div class="form-field">
-                    <label for="admin-notes">Overview</label>
-                    <textarea id="admin-notes" bind:value={adminForm.notes} rows="3" placeholder="Overview"></textarea>
-                  </div>
+                  {@render adminLoadedArtFields()}
+                  {@render adminTitleField()}
+                  {@render adminMetadataFields()}
                   <div class="form-actions">
                     <button type="submit" disabled={adminBusy}>{wishlistCreating ? 'Create Wish List Item' : 'Save Changes'}</button>
+                    {#if wishlistCreating}
+                      <button type="button" class="ghost" disabled={adminBusy} on:click={() => saveWishlistItem(true)}>Save &amp; Add Another</button>
+                    {/if}
                     <button type="button" on:click={() => { wishlistEditingId = null; adminContextItem = null; }}>Clear</button>
                   </div>
                   {#if adminError}
@@ -8823,403 +8895,16 @@
                   {/if}
                 </form>
               {:else if adminEditingId !== null}
-                <form class="admin-form" on:submit|preventDefault={saveAdminItem} novalidate>
+                <form class="admin-form" on:submit|preventDefault={() => saveAdminItem()} novalidate>
                   <h3>{adminContextItem?.title ?? 'Edit Item'}</h3>
-                  {#if libraryAdminTab === 'games'}
-                    <section class="admin-loaded-art" aria-label="Loaded Art">
-                      <p class="admin-loaded-art-title">Loaded Art</p>
-                      <div class="admin-loaded-art-grid">
-                        <div class="admin-loaded-art-item">
-                          <div class="admin-loaded-art-item-header">
-                            <span>Box Art</span>
-                            <div class="admin-art-item-actions">
-                              <label for="admin-upload-cover-art" class="admin-art-upload-button">Upload</label>
-                              <button type="button" class="admin-art-delete-button" on:click={() => clearAdminArtField('cover_image')} disabled={!adminForm.cover_image}>Delete</button>
-                            </div>
-                            <input
-                              id="admin-upload-cover-art"
-                              class="admin-art-upload-input"
-                              type="file"
-                              accept="image/*"
-                              on:change={(e) => handleGameArtUpload(e, 'cover_image')}
-                            />
-                          </div>
-                          <div class="admin-loaded-art-media">
-                            <button type="button" class="admin-loaded-art-preview" class:admin-loaded-art-preview--empty={!adminForm.cover_image} on:click={() => openLaunchboxArtPicker('cover_image')} aria-label="Choose box art from available sources">
-                              {#if adminForm.cover_image}
-                                <img src={adminForm.cover_image} alt="Fetched box art" />
-                              {:else}
-                                <div class="admin-loaded-art-empty">No box art loaded</div>
-                              {/if}
-                            </button>
-                          </div>
-                        </div>
-                        <div class="admin-loaded-art-item">
-                          <div class="admin-loaded-art-item-header">
-                            <span>Disc/Cart Art</span>
-                            <div class="admin-art-item-actions">
-                              <label for="admin-upload-disc-art" class="admin-art-upload-button">Upload</label>
-                              <button type="button" class="admin-art-delete-button" on:click={() => clearAdminArtField('disc_image')} disabled={!adminForm.disc_image}>Delete</button>
-                            </div>
-                            <input
-                              id="admin-upload-disc-art"
-                              class="admin-art-upload-input"
-                              type="file"
-                              accept="image/*"
-                              on:change={(e) => handleGameArtUpload(e, 'disc_image')}
-                            />
-                          </div>
-                          <div class="admin-loaded-art-media">
-                            <button type="button" class="admin-loaded-art-preview" class:admin-loaded-art-preview--empty={!adminForm.disc_image} on:click={() => openLaunchboxArtPicker('disc_image')} aria-label="Choose disc or cart art from available sources">
-                              {#if adminForm.disc_image}
-                                <img src={adminForm.disc_image} alt="Fetched disc/cart art" />
-                              {:else}
-                                <div class="admin-loaded-art-empty">No disc/cart art loaded</div>
-                              {/if}
-                            </button>
-                          </div>
-                        </div>
-                        <div class="admin-loaded-art-item">
-                          <div class="admin-loaded-art-item-header">
-                            <span>Spine Art</span>
-                            <div class="admin-art-item-actions">
-                              <label for="admin-upload-spine-art" class="admin-art-upload-button">Upload</label>
-                              <button type="button" class="admin-art-delete-button" on:click={() => clearAdminArtField('spine_image')} disabled={!adminForm.spine_image}>Delete</button>
-                            </div>
-                            <input
-                              id="admin-upload-spine-art"
-                              class="admin-art-upload-input"
-                              type="file"
-                              accept="image/*"
-                              on:change={(e) => handleGameArtUpload(e, 'spine_image')}
-                            />
-                          </div>
-                          <div class="admin-loaded-art-media">
-                            <button type="button" class="admin-loaded-art-preview" class:admin-loaded-art-preview--empty={!adminForm.spine_image} on:click={() => openLaunchboxArtPicker('spine_image')} aria-label="Choose spine art from available sources">
-                              {#if adminForm.spine_image}
-                                <img src={adminForm.spine_image} alt="Fetched spine art" />
-                              {:else}
-                                <div class="admin-loaded-art-empty">No spine art loaded</div>
-                              {/if}
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    </section>
-                  {:else if libraryAdminTab === 'music'}
-                    <section class="admin-loaded-art" aria-label="Loaded Album Art">
-                      <p class="admin-loaded-art-title">Loaded Art</p>
-                      <div class="admin-loaded-art-grid">
-                        <div class="admin-loaded-art-item">
-                          <div class="admin-loaded-art-item-header">
-                            <span>Album Art</span>
-                            <div class="admin-art-item-actions">
-                              <label for="admin-upload-album-art" class="admin-art-upload-button">Upload</label>
-                              <button type="button" class="admin-art-delete-button" on:click={() => clearAdminArtField('cover_image')} disabled={!adminForm.cover_image}>Delete</button>
-                            </div>
-                            <input
-                              id="admin-upload-album-art"
-                              class="admin-art-upload-input"
-                              type="file"
-                              accept="image/*"
-                              on:change={(e) => handleGameArtUpload(e, 'cover_image')}
-                            />
-                          </div>
-                          <div class="admin-loaded-art-media">
-                            <button type="button" class="admin-loaded-art-preview" class:admin-loaded-art-preview--empty={!adminForm.cover_image} on:click={() => openLaunchboxArtPicker('cover_image')} aria-label="Choose album art from Discogs and Deezer">
-                              {#if adminForm.cover_image}
-                                <img src={adminForm.cover_image} alt="Fetched album art" />
-                              {:else}
-                                <div class="admin-loaded-art-empty">No album art loaded</div>
-                              {/if}
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    </section>
-                  {/if}
-                  <div class="form-field admin-title-autocomplete">
-                    <label for="admin-item-title">Title</label>
-                    <input
-                      id="admin-item-title"
-                      type="text"
-                      bind:value={adminForm.title}
-                      placeholder="Title"
-                      required
-                      autocomplete="off"
-                      role="combobox"
-                      aria-autocomplete="list"
-                      aria-expanded={launchboxTitleSuggestionsOpen || musicAlbumSuggestionsOpen}
-                      aria-controls={launchboxTitleSuggestionsOpen ? 'game-title-results' : musicAlbumSuggestionsOpen ? 'music-title-results' : undefined}
-                      aria-activedescendant={titleSuggestionIndex >= 0 && (launchboxTitleSuggestionsOpen || musicAlbumSuggestionsOpen) ? `${launchboxTitleSuggestionsOpen ? 'game' : 'music'}-title-option-${titleSuggestionIndex}` : undefined}
-                      on:input={handleAdminTitleInput}
-                      on:keydown={handleTitleSearchKeydown}
-                      on:focus={handleAdminTitleFocus}
-                      on:blur={handleAdminTitleBlur}
-                    />
-                    {#if launchboxTitleSuggestionsBusy || musicAlbumSuggestionsBusy}<p role="status">Searching titles…</p>{/if}
-                    {#if titleSuggestionsError}<p role="alert">{titleSuggestionsError}</p>{/if}
-                    {#if launchboxTitleSuggestionsOpen && (launchboxTitleSuggestions.length > 0 || launchboxTitleSuggestionsBusy)}
-                      <ul id="game-title-results" class="admin-title-suggestions" role="listbox" aria-label="Game title results">
-                        {#if launchboxTitleSuggestionsBusy}
-                          <li class="admin-title-suggestion admin-title-suggestion--status">Searching LaunchBox...</li>
-                        {:else}
-                          {#each launchboxTitleSuggestions as suggestion, index}
-                            <li>
-                              <button
-                                type="button"
-                                class="admin-title-suggestion"
-                                class:active={titleSuggestionIndex === index}
-                                id={`game-title-option-${index}`}
-                                role="option"
-                                aria-selected={titleSuggestionIndex === index}
-                                on:click={() => selectLaunchboxTitleSuggestion(suggestion)}
-                              >
-                                <span class="admin-title-suggestion-title">{suggestion.title}</span>
-                                {#if suggestion.platform}
-                                  <span class="admin-title-suggestion-platform">{suggestion.platform}</span>
-                                {/if}
-                              </button>
-                            </li>
-                          {/each}
-                        {/if}
-                      </ul>
-                    {/if}
-                    {#if musicAlbumSuggestionsOpen && (musicAlbumSuggestions.length > 0 || musicAlbumSuggestionsBusy)}
-                      <ul id="music-title-results" class="admin-title-suggestions" role="listbox" aria-label="Album title results">
-                        {#if musicAlbumSuggestionsBusy}
-                          <li class="admin-title-suggestion admin-title-suggestion--status">Searching Deezer...</li>
-                        {:else}
-                          {#each musicAlbumSuggestions as suggestion, index}
-                            <li>
-                              <button
-                                type="button"
-                                class="admin-title-suggestion"
-                                class:active={titleSuggestionIndex === index}
-                                id={`music-title-option-${index}`}
-                                role="option"
-                                aria-selected={titleSuggestionIndex === index}
-                                on:click={() => selectMusicAlbumSuggestion(suggestion)}
-                              >
-                                <span class="admin-title-suggestion-title">{suggestion.title}</span>
-                                {#if suggestion.artist}
-                                  <span class="admin-title-suggestion-platform">{suggestion.artist}</span>
-                                {/if}
-                              </button>
-                            </li>
-                          {/each}
-                        {/if}
-                      </ul>
-                    {/if}
-                  </div>
-
-                  {#if libraryAdminTab === 'games'}
-                    <div class="form-field">
-                      <label for="admin-platform">Platform</label>
-                      <select id="admin-platform" bind:value={adminForm.platform} required>
-                        <option value="">Select console</option>
-                        {#each adminConsoleOptions as consoleName}
-                          <option value={consoleName}>{consoleName}</option>
-                        {/each}
-                      </select>
-                    </div>
-                    <button
-                      type="button"
-                      class="launchbox-fetch-button"
-                      class:pulse={canFetchLaunchBoxGameData() && !launchboxFetchBusy}
-                      disabled={launchboxFetchBusy}
-                      on:click={fetchLaunchBoxGameData}
-                    >
-                      {launchboxFetchBusy ? 'Fetching Game Data...' : 'Fetch Game Data'}
-                    </button>
-                    <div class="form-field">
-                      <label for="admin-launchbox-url">Manual Fetch - LaunchBox Link (Optional)</label>
-                      <div class="launchbox-url-fetch-row">
-                        <input
-                          id="admin-launchbox-url"
-                          type="url"
-                          bind:value={launchboxManualUrl}
-                          placeholder="https://gamesdb.launchbox-app.com/games/details/..."
-                        />
-                        <button
-                          type="button"
-                          class="launchbox-fetch-button"
-                          disabled={launchboxFetchBusy}
-                          on:click={fetchLaunchBoxGameDataFromUrl}
-                        >
-                          {launchboxFetchBusy ? 'Fetching...' : 'Fetch'}
-                        </button>
-                      </div>
-                    </div>
-                    {#if launchboxFetchError}
-                      <p class="admin-error launchbox-fetch-error">{launchboxFetchError}</p>
-                    {/if}
-                    <div class="admin-field-group">
-                      <label class="admin-field-label" for="admin-publishers">Publisher(s)</label>
-                      <div class="admin-chip-row">
-                        <select id="admin-publishers" bind:value={adminPublisherChoice} on:change={() => {
-                          if (adminPublisherChoice) {
-                            updateAdminSelection('publishers', adminPublisherChoice, 'add');
-                            adminPublisherChoice = '';
-                          }
-                        }}>
-                          <option value="">Select publisher</option>
-                          {#each adminPublisherOptions as publisherName}
-                            <option value={publisherName} disabled={adminForm.publishers.includes(publisherName)}>{publisherName}</option>
-                          {/each}
-                        </select>
-                      </div>
-                      {#if adminForm.publishers.length}
-                        <div class="admin-chip-list">
-                          {#each adminForm.publishers as publisherName}
-                            <button type="button" class="admin-chip" on:click={() => updateAdminSelection('publishers', publisherName, 'remove')}>
-                              {publisherName}
-                              <span aria-hidden="true">×</span>
-                            </button>
-                          {/each}
-                        </div>
-                      {/if}
-                    </div>
-                    <div class="admin-field-group">
-                      <label class="admin-field-label" for="admin-game-genres">Genre(s)</label>
-                      <div class="admin-chip-row">
-                        <select id="admin-game-genres" bind:value={adminGameGenreChoice} on:change={() => {
-                          if (adminGameGenreChoice) {
-                            updateAdminSelection('gameGenres', adminGameGenreChoice, 'add');
-                            adminGameGenreChoice = '';
-                          }
-                        }}>
-                          <option value="">Select genre</option>
-                          {#each adminGameGenreOptions as genreName}
-                            <option value={genreName} disabled={adminForm.gameGenres.includes(genreName)}>{genreName}</option>
-                          {/each}
-                        </select>
-                      </div>
-                      {#if adminForm.gameGenres.length}
-                        <div class="admin-chip-list">
-                          {#each adminForm.gameGenres as genreName}
-                            <button type="button" class="admin-chip" on:click={() => updateAdminSelection('gameGenres', genreName, 'remove')}>
-                              {genreName}
-                              <span aria-hidden="true">×</span>
-                            </button>
-                          {/each}
-                        </div>
-                      {/if}
-                    </div>
-                    <div class="form-field">
-                      <label for="admin-release-date">Release Date</label>
-                      <input id="admin-release-date" type="date" bind:value={adminForm.release_date} placeholder="Release date" />
-                    </div>
-                    <div class="form-field">
-                      <label for="admin-players">Players</label>
-                      <select id="admin-players" bind:value={adminForm.players}>
-                        <option value="">Number of players</option>
-                        {#each adminPlayerOptions as playerCount}
-                          <option value={String(playerCount)}>{playerCount}</option>
-                        {/each}
-                      </select>
-                    </div>
-                    <div class="form-field">
-                      <label for="admin-cooperative">Cooperative</label>
-                      <select id="admin-cooperative" bind:value={adminForm.cooperative}>
-                        {#each cooperativeOptions as cooperativeOption}
-                          <option value={cooperativeOption}>{cooperativeOption}</option>
-                        {/each}
-                      </select>
-                    </div>
-                    <div class="form-field">
-                      <label for="admin-rating">Rating</label>
-                      <select id="admin-rating" bind:value={adminForm.rating}>
-                        {#each gameRatingOptions as ratingOption}
-                          <option value={ratingOption}>{ratingOption}</option>
-                        {/each}
-                      </select>
-                    </div>
-                    <div class="form-field">
-                      <span class="star-field-label">Star Rating</span>
-                      <div class="star-picker" role="group" aria-label="Star rating out of 5">
-                        {#each [1, 2, 3, 4, 5] as n}
-                          <button
-                            type="button"
-                            class="star-btn"
-                            class:filled={adminForm.starRating !== null && n <= adminForm.starRating}
-                            aria-label="{n} star{n !== 1 ? 's' : ''}"
-                            on:click={() => { adminForm = { ...adminForm, starRating: adminForm.starRating === n ? null : n }; }}
-                          >★</button>
-                        {/each}
-                        {#if adminForm.starRating !== null}
-                          <button type="button" class="star-clear" on:click={() => { adminForm = { ...adminForm, starRating: null }; }} aria-label="Clear star rating">×</button>
-                        {/if}
-                      </div>
-                      <p class="star-picker-preview" aria-live="polite">
-                        {starDisplay(adminForm.starRating)}{adminForm.starRating !== null ? ` (${adminForm.starRating}/5)` : ''}
-                      </p>
-                    </div>
-                  {:else}
-                    <div class="form-field">
-                      <label for="admin-artist">Artist</label>
-                      <input id="admin-artist" type="text" bind:value={adminForm.artist} placeholder="Artist" />
-                    </div>
-                    <MusicReleasePicker
-                      title={adminForm.title} artist={adminForm.artist}
-                      searchUrl={apiPath('/api/music/releases/search')} dataUrl={apiPath('/api/music/releases/data')}
-                      headers={mediaHeaders()} apply={applyMusicReleaseData}
-                    />
-                    <button
-                      type="button"
-                      class="launchbox-fetch-button"
-                      class:pulse={canFetchMusicAlbumData() && !musicFetchBusy}
-                      disabled={musicFetchBusy}
-                      on:click={() => fetchMusicAlbumData()}
-                    >
-                      {musicFetchBusy ? 'Fetching Music Data...' : 'Fetch Music Data'}
-                    </button>
-                    {#if musicFetchError}
-                      <p class="admin-error launchbox-fetch-error">{musicFetchError}</p>
-                    {/if}
-                    <div class="form-field">
-                      <label for="admin-music-genre">Genre</label>
-                      <select id="admin-music-genre" bind:value={adminMusicGenreChoice} required on:change={() => {
-                        adminForm = { ...adminForm, musicGenre: adminMusicGenreChoice };
-                      }}>
-                        <option value="">Select genre</option>
-                        {#each adminMusicGenreOptions as genreName}
-                          <option value={genreName}>{genreName}</option>
-                        {/each}
-                      </select>
-                    </div>
-                    <div class="form-field">
-                      <label for="admin-music-release-date">Release Date</label>
-                      <input id="admin-music-release-date" type="date" bind:value={adminForm.release_date} placeholder="Release date" />
-                    </div>
-                    <div class="form-field">
-                      <span class="star-field-label">Star Rating</span>
-                      <div class="star-picker" role="group" aria-label="Album star rating out of 5">
-                        {#each [1, 2, 3, 4, 5] as n}
-                          <button
-                            type="button"
-                            class="star-btn"
-                            class:filled={adminForm.starRating !== null && n <= adminForm.starRating}
-                            aria-label="{n} star{n !== 1 ? 's' : ''}"
-                            on:click={() => { adminForm = { ...adminForm, starRating: adminForm.starRating === n ? null : n }; }}
-                          >★</button>
-                        {/each}
-                        {#if adminForm.starRating !== null}
-                          <button type="button" class="star-clear" on:click={() => { adminForm = { ...adminForm, starRating: null }; }} aria-label="Clear star rating">×</button>
-                        {/if}
-                      </div>
-                      <p class="star-picker-preview" aria-live="polite">
-                        {starDisplay(adminForm.starRating)}{adminForm.starRating !== null ? ` (${adminForm.starRating}/5)` : ''}
-                      </p>
-                    </div>
-                  {/if}
-                  <div class="form-field">
-                    <label for="admin-notes">Overview</label>
-                    <textarea id="admin-notes" bind:value={adminForm.notes} rows="3" placeholder="Overview"></textarea>
-                  </div>
-                  
+                  {@render adminLoadedArtFields()}
+                  {@render adminTitleField()}
+                  {@render adminMetadataFields()}
                   <div class="form-actions">
                     <button type="submit" disabled={adminBusy}>{adminEditingId === -1 ? 'Create Item' : 'Save Changes'}</button>
+                    {#if adminEditingId === -1}
+                      <button type="button" class="ghost" disabled={adminBusy} on:click={() => saveAdminItem(true)}>Save &amp; Add Another</button>
+                    {/if}
                     <button type="button" on:click={() => { adminEditingId = null; adminContextItem = null; }}>Clear</button>
                   </div>
 
@@ -9240,18 +8925,13 @@
                     {/if}
                   </p>
                   <button type="button" on:click={() => {
-                    if (libraryAdminTab === 'wishlists') {
-                      if (wishlistAdminSection === 'console') {
-                        resetWishlistSystemForm();
-                      } else {
-                        resetAdminForm(wishlistAdminSection === 'music' ? 'Music' : 'Games');
-                      }
+                    if (libraryAdminTab === 'wishlists' && wishlistAdminSection === 'console') {
+                      resetWishlistSystemForm();
                       wishlistEditingId = 'new';
                       wishlistCreating = true;
                       return;
                     }
-                    resetAdminForm(libraryAdminTab === 'music' ? 'Music' : 'Games');
-                    adminEditingId = -1;
+                    startNewAdminMediaItem();
                   }}>Create New {libraryAdminTab === 'wishlists' ? (wishlistAdminSection === 'console' ? 'Console' : wishlistAdminSection === 'games' ? 'Game' : 'Album') : libraryAdminTab === 'games' ? 'Game' : 'Album'}</button>
                   {#if adminError}
                     <p class="admin-error">{adminError}</p>

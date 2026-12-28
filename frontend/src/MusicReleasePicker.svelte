@@ -8,6 +8,7 @@
 <script lang="ts">
   export let title = '';
   export let artist = '';
+  export let notes = '';
   export let searchUrl: string;
   export let dataUrl: string;
   export let headers: Record<string, string>;
@@ -18,13 +19,24 @@
   let results: Array<{ release_id: string; title: string; artist: string; date: string; country: string; edition: string; source: string }> = [];
   let selected: MusicReleaseData | null = null;
   let image: string | null = null;
+  let failedImages: string[] = [];
   let requestId = 0;
   let searchedTitle = '';
   let searchedArtist = '';
+  // Match the release-link format used by selected_music_release on the backend.
+  $: recordedReleases = Array.from(
+    notes.matchAll(/^\s*Release:\s*(https:\/\/(?:musicbrainz\.org\/release\/[0-9a-f-]{36}|www\.discogs\.com\/release\/[1-9]\d*))\s*$/gim),
+    match => match[1].toLowerCase(),
+  );
+  $: releaseConflict = selected !== null
+    && recordedReleases.some(url => url !== selected?.source_url.toLowerCase());
   $: if (title !== searchedTitle || artist !== searchedArtist) {
     requestId += 1;
     results = [];
     selected = null;
+    image = null;
+    failedImages = [];
+    error = '';
     busy = false;
     searchedTitle = title;
     searchedArtist = artist;
@@ -42,6 +54,7 @@
     busy = true;
     error = '';
     selected = null;
+    failedImages = [];
     results = [];
     try {
       const data = await request(searchUrl, { title, artist, source });
@@ -60,6 +73,7 @@
     busy = true;
     error = '';
     selected = null;
+    failedImages = [];
     try {
       const data = await request(dataUrl, { release_id, source });
       if (id !== requestId) return;
@@ -70,6 +84,11 @@
     } finally {
       if (id === requestId) busy = false;
     }
+  }
+
+  function markImageFailed(url: string) {
+    failedImages = [...failedImages, url];
+    if (image === url) image = selected?.images.find(candidate => !failedImages.includes(candidate)) ?? null;
   }
 </script>
 
@@ -101,12 +120,16 @@
     <p><a href={selected.source_url} target="_blank" rel="noreferrer">Verify this release</a></p>
     <div class="release-covers">
       {#each selected.images as url}
-        <button type="button" class:selected={image === url} aria-label="Select this release cover" aria-pressed={image === url} on:click={() => image = url}>
-          <img src={url} alt={`${selected.title} release cover`} />
+        <button type="button" class:selected={image === url} disabled={failedImages.includes(url)} aria-label="Select this release cover" aria-pressed={image === url} on:click={() => image = url}>
+          <img src={url} alt={`${selected.title} release cover`} on:error={() => markImageFailed(url)} />
         </button>
       {/each}
     </div>
     {#if selected.status_note}<p role="status">{selected.status_note}</p>{/if}
-    <button type="button" on:click={() => { if (selected) apply(selected, image); }}>Apply release to draft</button>
+    {#if failedImages.length}<p role="status">Some release artwork could not be loaded and will not be applied. Upload a photograph if needed.</p>{/if}
+    {#if releaseConflict}
+      <p role="alert" class="admin-error">Remove the existing Release link from Overview and review its details before applying a different pressing.</p>
+    {/if}
+    <button type="button" disabled={releaseConflict} on:click={() => { if (selected) apply(selected, image); }}>Apply release to draft</button>
   {/if}
 </section>

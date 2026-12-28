@@ -80,8 +80,10 @@ When a fetch source finds multiple plausible matches, the backend raises `HTTPEx
 
 - `POST /api/music/releases/search` accepts `{title, artist, source}`; source is `musicbrainz` (default) or `discogs`. Results include release ID, date, country and pressing disambiguation.
 - `POST /api/music/releases/data` accepts `{release_id, source}` and returns release metadata, labeled track listing, source URL and front-cover candidates without persisting anything.
-- MusicBrainz artwork comes only from the selected Cover Art Archive release ID and must be an approved front image. HTTP 404 means explicitly missing artwork, not permission to substitute another pressing.
-- Both album editors require an explicit **Apply release to draft**, retain the physical-copy title and personal notes, and persist the release link in Overview when saved.
+- MusicBrainz artwork comes only from the selected Cover Art Archive release ID and must be an approved front image. HTTP 404 means explicitly missing artwork, not permission to substitute another pressing. If the archive is unavailable, the selected release details remain usable and a status message reports the artwork outage.
+- Both album editors require an explicit **Apply release to draft**, retain the physical-copy title and personal notes, and persist the release link in Overview when saved. Applying a different pressing is blocked until the existing release link is removed and its details reviewed.
+- Album Fetch Tools use a single recorded `Release:` link to fetch that exact pressing for owned and local wish-list items; multiple distinct release links return 409 for review. A recognized edition-labeled title with no selected release does not receive digital artwork or release dates. A MusicBrainz-selected release requires explicit Discogs matching for prices; Discogs-selected releases use their exact ID.
+- `POST /api/fetch-tools/music-preview` applies the same fetch rules to a transient wish-list copy and returns updated fields and status without saving. The browser's existing coordinated write/conflict handling saves any result.
 - Provider requests share bounded caching and throttling. Refusals/rate limits are surfaced and trigger a cooldown; Discogs challenge-scraping fallback is removed.
 
 ## TheCoverProject Spine-Cropping Feasibility (Analysis Only)

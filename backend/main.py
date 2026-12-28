@@ -807,6 +807,7 @@ class WishlistPriceFetchRequest(SQLModel):
     category: str
     platform: Optional[str] = None
     artist: Optional[str] = None
+    notes: Optional[str] = None
     product_url: Optional[str] = None
     release_id: Optional[int] = None
 
@@ -913,6 +914,7 @@ class DeezerMusicDataRequest(SQLModel):
     title: str
     artist: str
     album_id: Optional[int] = None
+    notes: Optional[str] = None
 
 
 class DeezerSearchRequest(SQLModel):
@@ -940,6 +942,7 @@ class PriceChartingPriceDataRequest(SQLModel):
 class DiscogsPriceDataRequest(SQLModel):
     title: str
     artist: str
+    notes: Optional[str] = None
     release_id: Optional[int] = None
 
 
@@ -952,6 +955,16 @@ class FetchToolItemRequest(SQLModel):
     mode: str = "all"  # art | details | all
     force: bool = False
     album_id: Optional[int] = None  # explicit Deezer album selection for music fetch-tool resolution
+
+
+class MusicFetchPreviewRequest(FetchToolItemRequest):
+    title: str
+    artist: str
+    notes: Optional[str] = None
+    genre: Optional[str] = None
+    cover_image: Optional[str] = None
+    release_date: Optional[str] = None
+    year_released: Optional[int] = None
 
 
 class BulkGamesRequest(SQLModel):
@@ -1832,13 +1845,46 @@ def process_fetch_tool_game_item(item: MediaItem, mode: str, force: bool) -> dic
     }
 
 
+def selected_music_release(notes: Optional[str]) -> Optional[Tuple[str, str]]:
+    releases = {release.lower() for release in re.findall(
+        r"(?im)^\s*Release:\s*https://(musicbrainz\.org/release/[0-9a-f-]{36}|www\.discogs\.com/release/[1-9]\d*)\s*$",
+        notes or "",
+    )}
+    if len(releases) > 1:
+        raise HTTPException(status_code=409, detail="Multiple selected release links are recorded. Review the item's Overview and keep only the correct pressing before fetching.")
+    if not releases:
+        return None
+    host_path = releases.pop()
+    return ("musicbrainz" if host_path.startswith("musicbrainz.org/") else "discogs", host_path.rsplit("/", 1)[-1])
+
+
 def process_fetch_tool_music_item(item: MediaItem, mode: str, force: bool, album_id: Optional[int] = None) -> dict:
     if item.category != "Music":
         raise HTTPException(status_code=400, detail="Item is not music")
     if not item.artist or not item.artist.strip():
         raise HTTPException(status_code=400, detail="Music item must have an artist")
 
-    fetched = fetch_music_album_data(item.title, item.artist, deezer_album_id=album_id)
+    selected = selected_music_release(item.notes)
+    if selected:
+        if album_id is not None:
+            raise HTTPException(status_code=409, detail="This item has a selected physical pressing. Review its release link before choosing digital-release data.")
+        fetched = fetch_release(selected[1], selected[0], pricing_get)
+        images = fetched.get("images") or []
+        fetched["coverImage"] = images[0] if images else None
+        fetched["release_date"] = normalize_release_date(fetched.get("release_date"))
+        fetched["year_released"] = parse_optional_int((fetched.get("release_date") or "")[:4])
+        source = selected[0]
+    else:
+        fetched = fetch_music_album_data(item.title, item.artist, deezer_album_id=album_id)
+        source = "deezer"
+        if metadata_lookup_title(item.title) != item.title:
+            fetched["coverImage"] = None
+            fetched["release_date"] = None
+            fetched["year_released"] = None
+            fetched["status_note"] = (
+                "This title identifies a physical edition, but no pressing is selected. "
+                "Digital-release artwork and dates were not applied; select the exact vinyl pressing in the editor."
+            )
     changed = False
 
     if mode in {"art", "all"}:
@@ -1869,7 +1915,7 @@ def process_fetch_tool_music_item(item: MediaItem, mode: str, force: bool, album
         "category": item.category,
         "mode": mode,
         "changed": changed,
-        "data_source": "deezer",
+        "data_source": source,
         "status_note": fetched.get("status_note", ""),
     }
 
@@ -2015,8 +2061,9 @@ def fetch_music_album_data(album: str, artist: str, deezer_album_id: Optional[in
         or best.get("cover_medium")
         or ""
     )
+    physical_edition = metadata_lookup_title(album) != album
     cover_image = None
-    if cover_url:
+    if cover_url and not physical_edition:
         try:
             cover_image = fetch_image_data_uri(cover_url)
         except Exception:
@@ -2054,6 +2101,14 @@ def fetch_music_album_data(album: str, artist: str, deezer_album_id: Optional[in
     status_note = "Deezer describes a digital release. Use Find your vinyl pressing for edition-specific artwork."
     if not cover_image:
         status_note += " Cover download was unavailable; upload an image or select a verified pressing."
+    if physical_edition:
+        cover_image = None
+        release_date = None
+        year_released = None
+        status_note = (
+            "This title identifies a physical edition. Digital-release artwork and dates were not applied; "
+            "select the exact vinyl pressing in the editor."
+        )
     return {
         "title": album if metadata_lookup_title(album) != album else album_details.get("title") or best.get("title", album),
         "artist": resolved_artist,
@@ -2722,6 +2777,11 @@ def fetch_price_data_for_item(item: MediaItem) -> Optional[dict]:
         artist = (item.artist or "").strip()
         if not artist:
             return None
+        selected = selected_music_release(item.notes)
+        if selected:
+            if selected[0] != "discogs":
+                raise HTTPException(status_code=409, detail="This item has a selected MusicBrainz pressing. Choose its matching Discogs release explicitly for pricing.")
+            return fetch_discogs_release_price_data(int(selected[1]))
         return fetch_discogs_price_data(item.title, artist)
     return None
 
@@ -4194,7 +4254,7 @@ def fetch_wishlist_item_price_data(
     if category == "Music" and not artist:
         raise HTTPException(status_code=400, detail="Artist is required to fetch music price data")
 
-    item = MediaItem(title=title, category=category, platform=platform, artist=artist, genre="")
+    item = MediaItem(title=title, category=category, platform=platform, artist=artist, genre="", notes=request.notes)
     try:
         if request.product_url and category == "Games":
             match = fetch_pricecharting_public_product(request.product_url, title, platform or "")
@@ -4317,7 +4377,7 @@ def fetch_music_price_data(payload: DiscogsPriceDataRequest, authorization: Opti
         if payload.release_id is not None:
             fetched = fetch_discogs_release_price_data(payload.release_id)
         else:
-            fetched = fetch_discogs_price_data(title, artist)
+            fetched = fetch_price_data_for_item(MediaItem(title=title, artist=artist, category="Music", genre="", notes=payload.notes))
     except HTTPException:
         raise
     except Exception as exc:
@@ -4411,6 +4471,28 @@ def fetch_tools_music_item(
             session.refresh(item)
 
         return result
+
+
+@app.post("/api/fetch-tools/music-preview")
+def preview_music_fetch(payload: MusicFetchPreviewRequest, authorization: Optional[str] = Header(default=None)) -> dict:
+    require_admin(authorization)
+    if payload.mode not in {"art", "details", "all"}:
+        raise HTTPException(status_code=400, detail="Invalid mode. Use art, details, or all")
+    item = MediaItem(
+        title=payload.title, artist=payload.artist, category="Music", genre=payload.genre or "",
+        notes=payload.notes, cover_image=payload.cover_image,
+        release_date=payload.release_date, year_released=payload.year_released,
+    )
+    try:
+        result = process_fetch_tool_music_item(item, payload.mode, payload.force, payload.album_id)
+    except HTTPException:
+        raise
+    except (requests.RequestException, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"Could not fetch music data: {exc}") from exc
+    return {
+        **result, "coverImage": item.cover_image, "genre": item.genre,
+        "release_date": item.release_date, "year_released": item.year_released, "notes": item.notes,
+    }
 
 
 @app.post("/api/launchbox/game-art-options")
@@ -4542,7 +4624,16 @@ def fetch_music_data(payload: DeezerMusicDataRequest, authorization: Optional[st
         raise HTTPException(status_code=400, detail="Album title and artist are required.")
 
     try:
-        return fetch_music_album_data(title, artist, deezer_album_id=payload.album_id)
+        selected = selected_music_release(payload.notes)
+        result = fetch_music_album_data(title, artist, deezer_album_id=payload.album_id)
+        if selected:
+            result["coverImage"] = None
+            result["release_date"] = None
+            result["year_released"] = None
+            result["status_note"] = (
+                "The draft has a selected physical pressing. Digital-release artwork and dates were not applied."
+            )
+        return result
     except HTTPException:
         raise
     except Exception as exc:

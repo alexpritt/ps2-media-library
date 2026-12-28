@@ -340,9 +340,9 @@ test('bulk retry skips a confirmed transfer but retries a failed item', async ({
 });
 
 for (const mode of ['individual', 'bulk'] as const) {
-  test(`${mode} media transfer cannot duplicate after a lost response and reload`, async ({ page }) => {
+  test(`${mode} media transfer cannot duplicate after a lost response and reload`, async ({ page, browserName }) => {
     const item = {
-      id: -10, wishlistId: `lost-response-${mode}`, wishlistKind: 'music',
+      id: -10, wishlistId: `lost-response-${mode}-${browserName}`, wishlistKind: 'music',
       title: `Lost Response ${mode} Album`, category: 'Music', genre: 'Rock',
       artist: 'Artist', price_data_json: '{}',
     };
@@ -407,9 +407,9 @@ for (const mode of ['individual', 'bulk'] as const) {
 }
 
 for (const mode of ['individual', 'bulk'] as const) {
-  test(`${mode} console transfer cannot duplicate after a lost response and reload`, async ({ page }) => {
+  test(`${mode} console transfer cannot duplicate after a lost response and reload`, async ({ page, browserName }) => {
     const item = {
-      id: `lost-console-${mode}`, wishlistId: `lost-console-${mode}`, wishlistKind: 'console',
+      id: `lost-console-${mode}-${browserName}`, wishlistId: `lost-console-${mode}-${browserName}`, wishlistKind: 'console',
       name: `Lost Console ${mode}`, shortName: 'LST', logo: 'LST',
       caseType: 'cartridge', appearancePreset: 'custom-preset',
     };
@@ -593,10 +593,10 @@ for (const mode of ['individual', 'bulk'] as const) {
 }
 
 for (const mode of ['individual', 'bulk'] as const) {
-  test(`${mode} music transfer persists wish-list metadata and saved pricing`, async ({ page }) => {
+  test(`${mode} music transfer persists wish-list metadata and saved pricing`, async ({ page, browserName }) => {
     const price = '{"average":{"standard":{"value":25}}}';
     const item = {
-      id: -10, wishlistId: `transfer-${mode}`, wishlistKind: 'music',
+      id: -10, wishlistId: `transfer-${mode}-${browserName}`, wishlistKind: 'music',
       title: `Transfer ${mode} Album`, category: 'Music', platform: 'CD', genre: 'Rock',
       genres: 'Rock, Pop', year_released: 2001, release_date: null, rating: 'E',
       players: 2, cooperative: 'Yes', artist: 'Artist', publisher: 'Label',

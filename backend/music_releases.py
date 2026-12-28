@@ -34,6 +34,8 @@ def search_releases(title: str, artist: str, source: Source, get: Get) -> list[d
 
 
 def fetch_release(release_id: str, source: Source, get: Get) -> dict:
+    artwork_unavailable = False
+    release_notes = ""
     if source == "musicbrainz":
         try:
             release_id = str(UUID(release_id))
@@ -59,7 +61,13 @@ def fetch_release(release_id: str, source: Source, get: Get) -> dict:
             ]
         except requests.HTTPError as exc:
             if exc.response is None or exc.response.status_code != 404:
+                artwork_unavailable = True
+        except requests.RequestException:
+            artwork_unavailable = True
+        except HTTPException as exc:
+            if exc.status_code < 500:
                 raise
+            artwork_unavailable = True
         url = f"https://musicbrainz.org/release/{release_id}"
         edition = release.get("disambiguation", "")
         country = release.get("country", "")
@@ -70,6 +78,7 @@ def fetch_release(release_id: str, source: Source, get: Get) -> dict:
         artist = ", ".join(entry.get("name", "") for entry in release.get("artists", []))
         tracks = [track.get("title", "") for track in release.get("tracklist", [])]
         labels = [entry.get("name", "") for entry in release.get("labels", [])]
+        release_notes = release.get("notes", "").strip() if isinstance(release.get("notes"), str) else ""
         date = release.get("released") or (str(release["year"]) if release.get("year") else None)
         genre = ", ".join(release.get("genres", []))
         images = [image.get("uri") for image in release.get("images", []) if image.get("type") == "primary"]
@@ -87,6 +96,8 @@ def fetch_release(release_id: str, source: Source, get: Get) -> dict:
         details.append("Labels: " + ", ".join(label for label in labels if label))
     if release.get("barcode"):
         details.append(f"Barcode: {release['barcode']}")
+    if release_notes:
+        details.append(f"Release notes (Discogs):\n{release_notes}")
     if tracks:
         details.append("Track listing:\n" + "\n".join(f"{index + 1}. {title}" for index, title in enumerate(tracks) if title))
     return {
@@ -95,5 +106,10 @@ def fetch_release(release_id: str, source: Source, get: Get) -> dict:
         "format": ", ".join(fmt for fmt in formats if fmt) or None, "region": country or None, "notes": "\n\n".join(value for value in details if value),
         "images": [url.replace("http://", "https://", 1) for url in images if isinstance(url, str)],
         "source": source, "source_url": url, "release_id": release_id,
-        "status_note": "" if images else "This specific release has no approved front-cover image. Upload your own photograph or select another verified release.",
+        "status_note": (
+            "Cover Art Archive is unavailable; release details were loaded without artwork. Try again later or upload your own photograph."
+            if artwork_unavailable else
+            "" if images else
+            "This specific release has no approved front-cover image. Upload your own photograph or select another verified release."
+        ),
     }

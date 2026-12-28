@@ -18,10 +18,11 @@ test('admin can create, edit, and remove a system', async ({ page }) => {
 
   await loginAsAdmin(page);
   await page.locator('.admin-hub-card', { hasText: 'System Manager' }).click();
-  await expect(page.locator('#new-system-name')).toBeVisible();
+  await expect(page.locator('#new-system-name')).toBeFocused();
 
   await page.locator('#new-system-name').fill(systemName);
   await page.locator('.add-button').click();
+  await expect(page.locator('#new-system-name')).toBeFocused();
 
   const row = page.locator('.systems-row', { hasText: systemName });
   await expect(row).toBeVisible();

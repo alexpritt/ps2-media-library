@@ -47,6 +47,46 @@ class PublicPricingAdapterTests(unittest.TestCase):
         self.assertIsNone(data["average_change_percent"])
         self.assertIsNone(data["sold_range"])
 
+    def test_public_page_title_platform_and_edition_fixtures(self):
+        cases = [
+            (
+                "https://www.pricecharting.com/game/playstation-2/god-of-war-ii",
+                "God of War II",
+                "PlayStation 2",
+                "God of War II",
+                "Playstation 2",
+            ),
+            (
+                "https://www.pricecharting.com/game/playstation-3/batman-arkham-city-goty",
+                "Batman: Arkham City GOTY Edition",
+                "PlayStation 3",
+                "Batman Arkham City Game of the Year Edition",
+                "Playstation 3",
+            ),
+        ]
+        for url, title, platform, candidate_title, candidate_platform in cases:
+            with self.subTest(title=title, platform=platform), patch.object(
+                main, "pricing_get", return_value=provider_response(
+                    url,
+                    f'<h1 id="product_name">{candidate_title} <a>{candidate_platform}</a></h1>'
+                    '<td id="used_price"><span class="price">$10.00</span></td>',
+                ),
+            ):
+                result = main.fetch_pricecharting_public_product(url, title, platform)
+            self.assertEqual(result["title"], candidate_title)
+            self.assertEqual(result["platform"], candidate_platform)
+            self.assertEqual(result["loose"], 10.0)
+
+    def test_public_page_rejects_platform_and_edition_mismatches(self):
+        url = "https://www.pricecharting.com/game/playstation-2/god-of-war"
+        html = """
+            <h1 id="product_name">God of War Collector's Edition <a>Playstation 2</a></h1>
+            <td id="used_price"><span class="price">$10.00</span></td>
+        """
+        with patch.object(main, "pricing_get", return_value=provider_response(url, html)):
+            self.assertIsNone(main.fetch_pricecharting_public_product(url, "God of War", "PlayStation 2"))
+            self.assertIsNone(main.fetch_pricecharting_public_product(url, "God of War Collector's Edition", "PlayStation 3"))
+
     def test_product_url_and_sequel_validation(self):
         with patch.object(main, "pricing_get", return_value=provider_response(self.product_url, self.product_html)) as get:
             self.assertIsNone(main.fetch_pricecharting_public_product(self.product_url, "God of War II", "PlayStation 2"))

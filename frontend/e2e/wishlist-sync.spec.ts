@@ -15,11 +15,135 @@ async function openGameWishlistManager(page: Page) {
   await page.locator('.admin-subtabs').getByRole('button', { name: 'Games', exact: true }).click();
 }
 
+async function openMusicWishlistManager(page: Page) {
+  await openGameWishlistManager(page);
+  await page.locator('.admin-subtabs').getByRole('button', { name: 'Music', exact: true }).click();
+}
+
 async function editTitle(page: Page, title: string, nextTitle: string) {
   await page.locator('.admin-row', { hasText: title }).getByRole('button', { name: 'Edit' }).click();
   await page.locator('#admin-item-title').fill(nextTitle);
   await page.locator('.admin-form').getByRole('button', { name: 'Save Changes' }).click();
 }
+
+test('game wish-list creation stays ready for the next entry', async ({ page }) => {
+  const suffix = Date.now();
+  const firstTitle = `Quick Wish Game One ${suffix}`;
+  const secondTitle = `Quick Wish Game Two ${suffix}`;
+  await page.route('**/api/wishlist/games', route => route.fulfill({ json: [] }));
+  await page.route('**/api/wishlist/games/changes/apply', route =>
+    route.fulfill({ json: { status: 'applied', item: route.request().postDataJSON().item } }));
+  await openGameWishlistManager(page);
+  await page.getByRole('button', { name: 'Create New Game' }).click();
+  const title = page.locator('#admin-item-title');
+  await expect(title).toBeFocused();
+
+  await title.fill(firstTitle);
+  await page.locator('#admin-game-genres').selectOption('Action');
+  await page.getByRole('button', { name: 'Save & Add Another' }).click();
+  await expect(title).toHaveValue('');
+  await expect(title).toBeFocused();
+  await expect(page.locator('.admin-status')).toContainText('Ready for another');
+
+  await title.fill(secondTitle);
+  await page.locator('#admin-game-genres').selectOption('Action');
+  await page.getByRole('button', { name: 'Create Wish List Item' }).click();
+  await expect(page.locator('.admin-row', { hasText: firstTitle })).toBeVisible();
+  await expect(page.locator('.admin-row', { hasText: secondTitle })).toBeVisible();
+});
+
+test('music wish-list creation stays ready for the next entry', async ({ page }) => {
+  const suffix = Date.now();
+  const firstTitle = `Quick Wish Album One ${suffix}`;
+  const secondTitle = `Quick Wish Album Two ${suffix}`;
+  await page.route('**/api/deezer/search', route => route.fulfill({ json: { results: [] } }));
+  await openMusicWishlistManager(page);
+  await page.getByRole('button', { name: 'Create New Album' }).click();
+  const title = page.locator('#admin-item-title');
+  await expect(title).toBeFocused();
+
+  await title.fill(firstTitle);
+  await page.locator('#admin-artist').fill('Test Artist');
+  await page.locator('#admin-music-genre').selectOption('Rock');
+  await page.getByRole('button', { name: 'Save & Add Another' }).click();
+  await expect(title).toHaveValue('');
+  await expect(title).toBeFocused();
+
+  await title.fill(secondTitle);
+  await page.locator('#admin-artist').fill('Test Artist');
+  await page.locator('#admin-music-genre').selectOption('Rock');
+  await page.getByRole('button', { name: 'Create Wish List Item' }).click();
+  await expect(page.locator('.admin-row', { hasText: firstTitle })).toBeVisible();
+  await expect(page.locator('.admin-row', { hasText: secondTitle })).toBeVisible();
+});
+
+test('console wish-list adds are available directly from the console wishlist view', async ({ page }) => {
+  const suffix = Date.now();
+  const firstName = `Quick Add Console One ${suffix}`;
+  const secondName = `Quick Add Console Two ${suffix}`;
+  const wishlistLoaded = page.waitForResponse('**/api/wishlist/games');
+  await page.goto('/');
+  await wishlistLoaded;
+  await page.locator('.boot-screen').press('Space');
+  await page.getByRole('button', { name: 'Games', exact: true }).click();
+  await page.getByRole('button', { name: 'Show Console Wish List' }).click();
+  await page.locator('.admin-launch').click();
+  await page.locator('#admin-password').fill('test-admin-password');
+  await page.getByRole('button', { name: 'Log In' }).click();
+  await page.locator('.admin-panel .popup-close').click();
+
+  await page.getByRole('button', { name: 'Add Console to Wish List' }).click();
+  const name = page.locator('#wishlist-console-name');
+  await expect(name).toBeFocused();
+  await name.fill(firstName);
+  await page.getByRole('button', { name: 'Save & Add Another' }).click();
+  await expect(name).toHaveValue('');
+  await expect(name).toBeFocused();
+  await expect(page.locator('.admin-status')).toContainText('Ready for another');
+  await name.fill(secondName);
+  await page.getByRole('button', { name: 'Save Wish List Item' }).click();
+  await expect(page.locator('.admin-row', { hasText: firstName })).toBeVisible();
+  await expect(page.locator('.admin-row', { hasText: secondName })).toBeVisible();
+});
+
+test('album fetch tools preserve pressing identity and show partial-provider notes', async ({ page }) => {
+  const notes = 'Release: https://musicbrainz.org/release/f31f2430-2d53-45f5-9c2c-bd83ea57e48a';
+  const item = {
+    id: -1, wishlistId: 'pressing-fetch', wishlistKind: 'music',
+    title: 'Special Vinyl', category: 'Music', artist: 'Artist', genre: '',
+    notes, cover_image: 'https://example.com/existing.jpg',
+  };
+  await page.addInitScript(item => localStorage.setItem('ps2-music-wishlist', JSON.stringify([item])), item);
+  await page.route('**/api/media', route => route.fulfill({ json: [
+    { id: 987, title: 'Owned Vinyl', category: 'Music', artist: 'Artist', genre: '' },
+  ] }));
+  await page.route('**/api/fetch-tools/music/987', route => route.fulfill({ json: {
+    changed: false, status_note: 'Owned pressing has no cover.',
+  } }));
+  await page.route('**/api/fetch-tools/music-preview', route => {
+    expect(route.request().postDataJSON()).toMatchObject({
+      title: 'Special Vinyl', notes, mode: 'art', force: true, cover_image: item.cover_image,
+    });
+    return route.fulfill({ json: {
+      changed: false, notes, coverImage: item.cover_image, status_note: 'Selected pressing has no cover.',
+    } });
+  });
+  await page.goto('/');
+  await page.locator('.boot-screen').press('Space');
+  await page.getByRole('button', { name: 'Games', exact: true }).click();
+  await page.locator('.admin-launch').click();
+  await page.locator('#admin-password').fill('test-admin-password');
+  await page.getByRole('button', { name: 'Log In' }).click();
+  await page.locator('.admin-hub-card', { hasText: 'Fetch Tools' }).click();
+  const row = page.locator('.fetch-tool-row', { hasText: 'Album Art' });
+  await row.getByRole('button', { name: 'Re-fetch All' }).click();
+  await expect(row.locator('.fetch-tool-status')).toContainText('Done. Updated 0/2.');
+  await expect(row.locator('.fetch-tool-result-item')).toHaveCount(2);
+  await expect(row.locator('.fetch-tool-result-item').first()).toContainText('Owned pressing has no cover.');
+  await expect(row.locator('.fetch-tool-result-item').last()).toContainText('Selected pressing has no cover.');
+  const document = await page.evaluate(() => JSON.parse(localStorage.getItem('ps2-music-wishlist-coordinated-v1') || 'null'));
+  expect(document.items[0]).toMatchObject({ notes, cover_image: item.cover_image });
+});
 
 for (const kind of ['games', 'music'] as const) {
   test(`fetch tools process ${kind} wish-list items after owned items`, async ({ page }) => {

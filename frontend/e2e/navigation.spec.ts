@@ -8,7 +8,11 @@ for (const width of [1280, 390]) {
       id: 10000 + index, title: `Gesture Game ${String(index).padStart(2, '0')}`,
       category: 'Games', platform: 'PlayStation 2', genre: 'Action',
     }));
-    await page.route('**/api/media**', route => route.fulfill({ json: items }));
+    let libraryLoads = 0;
+    await page.route('**/api/media**', route => {
+      if (new URL(route.request().url()).searchParams.has('category')) libraryLoads += 1;
+      return route.fulfill({ json: items });
+    });
     await page.goto('/');
     await page.getByRole('button', { name: 'Games', exact: true }).click();
     await page.getByRole('button', { name: 'Select PlayStation 2' }).click();
@@ -35,15 +39,101 @@ for (const width of [1280, 390]) {
     await grid.dispatchEvent('pointermove', { pointerId: 7, pointerType: 'touch', clientX: 105, clientY: 180 });
     await grid.dispatchEvent('pointerup', { pointerId: 7, pointerType: 'touch', clientX: 105, clientY: 180 });
     await expect.poll(() => page.evaluate(() => history.state.page)).toBe(1);
-    await page.getByRole('button', { name: 'Previous page' }).click();
+    await page.locator('.library-screen').getByRole('button', { name: 'Previous page' }).click();
     await expect.poll(() => page.evaluate(() => history.state.page)).toBe(0);
+    const loadsBeforeHistory = libraryLoads;
     await page.goBack();
     await expect.poll(() => page.evaluate(() => history.state.page)).toBe(1);
+    await expect(grid).toHaveCSS('--page-direction', '1');
+    await page.goBack();
+    await expect.poll(() => page.evaluate(() => history.state.page)).toBe(0);
+    await expect(grid).toHaveCSS('--page-direction', '-1');
+    expect(libraryLoads).toBe(loadsBeforeHistory);
+    await page.locator('.library-search-toggle').click();
+    await page.getByPlaceholder('Search title, genre, year...').fill('Gesture Game');
+    await expect(grid).toHaveCSS('--page-direction', '0');
     await expect(grid.locator('.library-card').first()).toBeVisible();
     await grid.locator('.library-card').first().click();
     await expect(page.locator('.details-screen')).toBeVisible();
   });
 }
+
+test('browser history retains the selected music wish-list page', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const items = Array.from({ length: 40 }, (_, index) => ({
+    id: -index - 1, wishlistId: `history-${index}`, wishlistKind: 'music',
+    title: `History Album ${index}`, category: 'Music', artist: 'Artist', genre: 'Rock',
+  }));
+  await page.addInitScript(items => localStorage.setItem('ps2-music-wishlist', JSON.stringify(items)), items);
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Music', exact: true }).click();
+  await page.getByRole('button', { name: 'Show Music Wish List' }).click();
+  const library = page.locator('.library-screen');
+  await library.getByRole('button', { name: 'Next page' }).click();
+  await library.getByRole('button', { name: 'Next page' }).click();
+  await expect.poll(() => page.evaluate(() => history.state.page)).toBe(2);
+  await page.goBack();
+  await expect.poll(() => page.evaluate(() => history.state.page)).toBe(1);
+  await expect(library.locator('.library-grid')).toHaveCSS('--page-direction', '-1');
+  await expect(library.locator('.library-card').first()).toBeVisible();
+});
+
+test.describe('native touch pagination', () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 900 } });
+  test('swipes turn pages, cancellation and vertical gestures do not open items', async ({ page, browserName }) => {
+    test.skip(browserName !== 'chromium', 'Chrome DevTools Protocol supplies native touch input.');
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.route('**/api/media**', route => route.fulfill({ json: Array.from({ length: 10 }, (_, index) => ({
+      id: 20000 + index, title: `Touch Game ${index}`, category: 'Games',
+      platform: 'PlayStation 2', genre: 'Action',
+    })) }));
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Games', exact: true }).click();
+    await page.getByRole('button', { name: 'Select PlayStation 2' }).click();
+    const card = page.locator('.library-card').nth(1);
+    await expect(card).toBeVisible();
+    const box = await card.boundingBox();
+    if (!box) throw new Error('Card is not visible');
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    const cdp = await page.context().newCDPSession(page);
+    const touch = async (type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel', px?: number, py?: number) => {
+      await cdp.send('Input.dispatchTouchEvent', {
+        type, touchPoints: px == null || py == null ? [] : [{ x: px, y: py, id: 1 }],
+      });
+    };
+    await touch('touchStart', x, y);
+    await touch('touchMove', x + 100, y);
+    await touch('touchEnd');
+    await expect.poll(() => page.evaluate(() => history.state.page)).toBe(0);
+    await touch('touchStart', x, y);
+    await touch('touchMove', x - 100, y);
+    await touch('touchEnd');
+    await expect.poll(() => page.evaluate(() => history.state.page)).toBe(1);
+    await expect(page.locator('.details-screen')).toHaveCount(0);
+    const library = page.locator('.library-screen');
+    const totalPages = Number((await library.locator('.pager-info').innerText()).split('/')[1].trim());
+    for (let current = 1; current < totalPages - 1; current += 1) {
+      await library.getByRole('button', { name: 'Next page' }).click();
+    }
+    const lastPage = totalPages - 1;
+    await expect.poll(() => page.evaluate(() => history.state.page)).toBe(lastPage);
+    await touch('touchStart', x, y);
+    await touch('touchMove', x - 100, y);
+    await touch('touchEnd');
+    await expect.poll(() => page.evaluate(() => history.state.page)).toBe(lastPage);
+    await touch('touchStart', x, y);
+    await touch('touchMove', x + 100, y);
+    await touch('touchCancel');
+    await expect.poll(() => page.evaluate(() => history.state.page)).toBe(lastPage);
+    await touch('touchStart', x, y);
+    await touch('touchMove', x + 5, y + 100);
+    await touch('touchEnd');
+    await expect.poll(() => page.evaluate(() => history.state.page)).toBe(lastPage);
+    await expect(page.locator('.details-screen')).toHaveCount(0);
+    await cdp.detach();
+  });
+});
 
 test('unsupported boot video falls back to usable library choices', async ({ page }) => {
   await page.route('**/ps2-intro*', route => route.abort());
