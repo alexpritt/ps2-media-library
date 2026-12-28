@@ -7,6 +7,17 @@ import main
 
 
 class CoverPriorityTests(unittest.TestCase):
+    def test_ambiguous_launchbox_match_is_not_replaced_by_fallback(self):
+        ambiguity = HTTPException(status_code=409, detail="Select a match")
+        with patch.object(main, "fetch_launchbox_game_data", side_effect=ambiguity), patch.object(
+            main, "find_launchbox_metadata_match"
+        ) as metadata, patch.object(main, "fetch_igdb_game_data") as igdb:
+            with self.assertRaises(HTTPException) as context:
+                main.fetch_game_data_with_fallback("Crash", "PlayStation 2")
+        self.assertEqual(context.exception.status_code, 409)
+        metadata.assert_not_called()
+        igdb.assert_not_called()
+
     def test_prefers_launchbox_cover_when_present(self):
         with patch.object(main, "fetch_igdb_cover_options", return_value=["igdb-cover"]), patch.object(
             main,

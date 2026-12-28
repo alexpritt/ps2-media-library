@@ -1,6 +1,6 @@
 # Game Fetch Logic Reference (Agent Context)
 
-Last updated: 2026-07-01 (Phase 3: Fetch Accuracy & Candidate-Selection Overhaul)
+Last updated: 2026-12-28
 
 This document stores the canonical context provided by the user for game fetch behavior so future agents can quickly align with intended logic.
 
@@ -42,6 +42,12 @@ Apply the same non-fatal unavailable-resource logic to the art picker popups for
 Also include scraped image options for the selected category from fallback resources alongside LaunchBox options.
 
 ## Candidate-Selection Contract (Phase 3)
+
+LaunchBox search uses `/games/results/{encoded-title}`; the obsolete `?search=` parameter returns an unrelated browse page. Candidates must match the requested platform and any supplied sequel number (Arabic and Roman numerals are equivalent). Physical-copy labels are retried against the base title, and numeric titles are retried with Roman numerals when needed. Ambiguous web matches remain HTTP 409 rather than being replaced by an unrelated metadata fallback.
+
+The optional metadata ZIP fallback uses the same platform/sequel checks. Downloads and total uncompressed XML are capped at 64 MiB, with incremental XML parsing and serialized cache refreshes. Oversized metadata is reported in backend logs and does not replace the previous cache.
+
+Deezer album search omits physical-copy labels such as bracketed editions and anniversary box sets. Multiple releases still require explicit selection through the album editor's search suggestions; provider errors are not reported as empty searches.
 
 When a fetch source finds multiple plausible matches, the backend raises `HTTPException(409)` instead of guessing, so the caller can disambiguate. This mirrors the existing LaunchBox `choose_launchbox_candidate` contract for two additional sources:
 

@@ -111,6 +111,8 @@ _launchbox_metadata_cache: List[dict] = []
 _launchbox_metadata_last_refresh_at = 0.0
 _launchbox_metadata_source_url: Optional[str] = None
 _launchbox_metadata_last_error: Optional[str] = None
+_launchbox_metadata_refresh_lock = threading.Lock()
+LAUNCHBOX_METADATA_MAX_BYTES = 64 * 1024 * 1024
 _pricing_last_request_at = 0.0
 _pricing_request_lock = threading.Lock()
 _pricing_scheduler_started = False
@@ -329,15 +331,9 @@ def launchbox_metadata_candidate_urls() -> List[str]:
 def try_download_launchbox_metadata_zip() -> Tuple[Optional[bytes], Optional[str]]:
     for candidate_url in launchbox_metadata_candidate_urls():
         try:
-            response = requests.get(candidate_url, timeout=30, headers=DEFAULT_HTTP_HEADERS)
+            content, content_type = download_launchbox_metadata_url(candidate_url, 30)
         except requests.RequestException:
             continue
-
-        if not response.ok:
-            continue
-
-        content_type = (response.headers.get("content-type") or "").lower()
-        content = response.content
 
         if candidate_url.lower().endswith(".zip") or "application/zip" in content_type or content[:2] == b"PK":
             return content, candidate_url
@@ -345,10 +341,7 @@ def try_download_launchbox_metadata_zip() -> Tuple[Optional[bytes], Optional[str
         if "html" not in content_type:
             continue
 
-        try:
-            soup = BeautifulSoup(response.text, "html.parser")
-        except Exception:
-            continue
+        soup = BeautifulSoup(content, "html.parser")
 
         for anchor in soup.find_all("a", href=True):
             href = anchor.get("href", "")
@@ -360,88 +353,98 @@ def try_download_launchbox_metadata_zip() -> Tuple[Optional[bytes], Optional[str
                 continue
             resolved = urljoin(candidate_url, href)
             try:
-                zip_response = requests.get(resolved, timeout=45, headers=DEFAULT_HTTP_HEADERS)
+                zip_content, _ = download_launchbox_metadata_url(resolved, 45)
             except requests.RequestException:
                 continue
-            if zip_response.ok and zip_response.content[:2] == b"PK":
-                return zip_response.content, resolved
+            if zip_content[:2] == b"PK":
+                return zip_content, resolved
 
     return None, None
+
+
+def download_launchbox_metadata_url(url: str, timeout: int) -> Tuple[bytes, str]:
+    with requests.get(url, timeout=timeout, headers=DEFAULT_HTTP_HEADERS, stream=True) as response:
+        response.raise_for_status()
+        content = io.BytesIO()
+        for chunk in response.iter_content(chunk_size=65536):
+            if content.tell() + len(chunk) > LAUNCHBOX_METADATA_MAX_BYTES:
+                raise ValueError("LaunchBox metadata download exceeds the 64 MiB limit")
+            content.write(chunk)
+        return content.getvalue(), (response.headers.get("content-type") or "").lower()
 
 
 def parse_launchbox_metadata_zip_entries(zip_content: bytes) -> List[dict]:
     entries: List[dict] = []
 
-    def first_text(node: Element, tags: List[str]) -> Optional[str]:
-        for tag in tags:
-            direct = node.find(tag)
-            if direct is not None and direct.text:
-                value = direct.text.strip()
-                if value:
-                    return value
-            nested = node.find(f".//{tag}")
-            if nested is not None and nested.text:
-                value = nested.text.strip()
-                if value:
-                    return value
-        return None
-
-    def split_multi(value: Optional[str]) -> List[str]:
-        if not value:
-            return []
-        parts = re.split(r"[;,|]", value)
-        return [part.strip() for part in parts if part.strip()]
-
     with zipfile.ZipFile(io.BytesIO(zip_content)) as archive:
+        xml_size = sum(info.file_size for info in archive.infolist() if info.filename.lower().endswith(".xml"))
+        if xml_size > LAUNCHBOX_METADATA_MAX_BYTES:
+            raise ValueError("LaunchBox metadata XML exceeds the 64 MiB limit")
         for name in archive.namelist():
             if not name.lower().endswith(".xml"):
                 continue
             try:
-                payload = archive.read(name)
-                root = ET.fromstring(payload)
-            except Exception:
-                continue
+                with archive.open(name) as source:
+                    events = ET.iterparse(source, events=("start", "end"))
+                    stack: List[Element] = []
+                    for event, node in events:
+                        if event == "start":
+                            stack.append(node)
+                            continue
+                        if node.tag.lower() == "game":
+                            entries.append(parse_launchbox_metadata_game(node))
+                        stack.pop()
+                        if not stack or (len(stack) == 1 and stack[0].tag.lower() != "game") or node.tag.lower() == "game":
+                            node.clear()
+                            if stack:
+                                stack[-1].remove(node)
+            except ET.ParseError as exc:
+                logger.warning("Could not parse LaunchBox metadata XML %s: %s", name, exc)
 
-            game_nodes = root.findall(".//Game")
-            if root.tag.lower() == "game":
-                game_nodes = [root]
+    return [entry for entry in entries if entry["title"]]
 
-            for game_node in game_nodes:
-                title = first_text(game_node, ["Title", "Name", "GameTitle"])
-                platform = first_text(game_node, ["Platform", "PlatformName", "Console"])
-                if not title:
-                    continue
 
-                release_date = normalize_release_date(
-                    first_text(game_node, ["ReleaseDate", "ReleaseDateUtc", "ReleaseDateUTC", "Release", "Year"])
-                )
-                year_released = parse_optional_int(first_text(game_node, ["ReleaseYear", "Year"]))
-                if year_released is None and release_date:
-                    year_released = parse_optional_int(release_date[:4])
+def parse_launchbox_metadata_game(game_node: Element) -> dict:
+    def first_text(tags: List[str]) -> Optional[str]:
+        for tag in tags:
+            match = game_node.find(f".//{tag}")
+            if match is not None and match.text and match.text.strip():
+                return match.text.strip()
+        return None
 
-                entries.append(
-                    {
-                        "title": title,
-                        "platform": platform,
-                        "release_date": release_date,
-                        "year_released": year_released,
-                        "rating": first_text(game_node, ["ESRB", "Rating"]),
-                        "players": first_text(game_node, ["MaxPlayers", "Players"]),
-                        "cooperative": first_text(game_node, ["Cooperative", "Co-op", "CoOp"]),
-                        "publishers": split_multi(first_text(game_node, ["Publishers", "Publisher"])),
-                        "gameGenres": split_multi(first_text(game_node, ["Genres", "Genre"])),
-                        "notes": first_text(game_node, ["Overview", "Description", "Summary"]),
-                        "coverImage": None,
-                        "spineImage": None,
-                        "discImage": None,
-                        "metadata_source": "launchbox-metadata-zip",
-                    }
-                )
+    def split_multi(value: Optional[str]) -> List[str]:
+        return [part.strip() for part in re.split(r"[;,|]", value or "") if part.strip()]
 
-    return entries
+    title = first_text(["Title", "Name", "GameTitle"])
+    platform = first_text(["Platform", "PlatformName", "Console"])
+    release_date = normalize_release_date(first_text(["ReleaseDate", "ReleaseDateUtc", "ReleaseDateUTC", "Release", "Year"]))
+    year_released = parse_optional_int(first_text(["ReleaseYear", "Year"]))
+    if year_released is None and release_date:
+        year_released = parse_optional_int(release_date[:4])
+    return {
+        "title": title,
+        "platform": platform,
+        "release_date": release_date,
+        "year_released": year_released,
+        "rating": first_text(["ESRB", "Rating"]),
+        "players": first_text(["MaxPlayers", "Players"]),
+        "cooperative": first_text(["Cooperative", "Co-op", "CoOp"]),
+        "publishers": split_multi(first_text(["Publishers", "Publisher"])),
+        "gameGenres": split_multi(first_text(["Genres", "Genre"])),
+        "notes": first_text(["Overview", "Description", "Summary"]),
+        "coverImage": None,
+        "spineImage": None,
+        "discImage": None,
+        "metadata_source": "launchbox-metadata-zip",
+    }
 
 
 def refresh_launchbox_metadata_cache(force_refresh: bool = False) -> None:
+    with _launchbox_metadata_refresh_lock:
+        _refresh_launchbox_metadata_cache(force_refresh)
+
+
+def _refresh_launchbox_metadata_cache(force_refresh: bool = False) -> None:
     global _launchbox_metadata_cache
     global _launchbox_metadata_last_refresh_at
     global _launchbox_metadata_source_url
@@ -468,53 +471,20 @@ def refresh_launchbox_metadata_cache(force_refresh: bool = False) -> None:
         _launchbox_metadata_source_url = source_url
     except Exception as exc:
         _launchbox_metadata_last_error = str(exc)
+        logger.warning("LaunchBox metadata cache refresh failed: %s", exc)
 
 
 def find_launchbox_metadata_match(title: str, platform: str) -> Optional[dict]:
     refresh_launchbox_metadata_cache()
     if not _launchbox_metadata_cache:
         return None
-
-    target_title = normalize_launchbox_key(title)
-    target_title_loose = normalize_title_for_match(title)
-    target_tokens = set(title_tokens(title))
-    target_platform = normalize_launchbox_key(platform)
-
-    best_entry = None
-    best_score = -1
-
-    for entry in _launchbox_metadata_cache:
-        candidate_title = str(entry.get("title") or "")
-        candidate_platform = str(entry.get("platform") or "")
-        candidate_title_key = normalize_launchbox_key(candidate_title)
-        candidate_title_loose = normalize_title_for_match(candidate_title)
-        candidate_tokens = set(title_tokens(candidate_title))
-        candidate_platform_key = normalize_launchbox_key(candidate_platform)
-
-        score = 0
-        if candidate_title_key and candidate_title_key == target_title:
-            score += 140
-        elif candidate_title_key and target_title and (target_title in candidate_title_key or candidate_title_key in target_title):
-            score += 90
-
-        if target_tokens and candidate_tokens:
-            overlap = len(target_tokens.intersection(candidate_tokens))
-            union = len(target_tokens.union(candidate_tokens))
-            if union:
-                score += int((overlap / union) * 80)
-
-        if target_title_loose and candidate_title_loose:
-            similarity = SequenceMatcher(None, target_title_loose, candidate_title_loose).ratio()
-            score += int(similarity * 50)
-
-        if target_platform and candidate_platform_key and (target_platform in candidate_platform_key or candidate_platform_key in target_platform):
-            score += 35
-
-        if score > best_score:
-            best_score = score
-            best_entry = entry
-
-    if not best_entry or best_score < 70:
+    try:
+        best_entry = choose_launchbox_candidate(_launchbox_metadata_cache, title, platform)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            return None
+        raise
+    if score_launchbox_candidate(best_entry, title, platform) < 70:
         return None
     return dict(best_entry)
 
@@ -1296,6 +1266,19 @@ def normalize_title_for_match(value: str) -> str:
     return lowered
 
 
+def metadata_lookup_title(title: str) -> str:
+    # Physical-copy labels are not part of the provider's game or album title.
+    title = re.sub(
+        r"\s*\[(?=[^\]]*(?:disc only|steelbook|steelcase|edition|anniversary|signed))[^\]]+\]\s*$",
+        "", title, flags=re.IGNORECASE,
+    )
+    title = re.sub(
+        r"\s+(?:GOTY Edition|\d+(?:st|nd|rd|th)\s+Anniversary(?:\s+Deluxe)?(?:\s+Edition)?(?:\s+Box Set)?)$",
+        "", title, flags=re.IGNORECASE,
+    )
+    return title.strip()
+
+
 def title_tokens(value: str) -> List[str]:
     return [token for token in normalize_title_for_match(value).split(" ") if token]
 
@@ -1481,7 +1464,11 @@ def launchbox_detail_payload(title: str, platform: str, launchbox_url: Optional[
 
     try:
         return fetch_launchbox_game_data(title, platform)
-    except Exception as exc:
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            raise
+        errors.append(str(exc.detail))
+    except requests.RequestException as exc:
         errors.append(str(exc))
 
     metadata_match = find_launchbox_metadata_match(title, platform)
@@ -1590,6 +1577,8 @@ def fetch_game_data_with_fallback(title: str, platform: str) -> dict:
         payload["launchbox_status"] = launchbox_unavailable_status_message(unavailable_resources, platform)
         return payload
     except Exception as exc:
+        if isinstance(exc, HTTPException) and exc.status_code == 409:
+            raise
         igdb_payload = fetch_igdb_game_data(title, platform)
         if igdb_payload:
             igdb_payload = apply_cover_priority(title, platform, igdb_payload)
@@ -1893,10 +1882,14 @@ def score_music_match(item: dict, artist: str, album: str) -> int:
 
 def search_deezer_albums(album: str, artist: str) -> List[dict]:
     """Return the raw Deezer album search result list (up to 25 entries)."""
-    url = f"https://api.deezer.com/search/album?q={quote(artist + ' ' + album)}&limit=25"
+    lookup_album = metadata_lookup_title(album)
+    url = f"https://api.deezer.com/search/album?q={quote(artist + ' ' + lookup_album)}&limit=25"
     response = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
     response.raise_for_status()
-    items = response.json().get("data", [])
+    payload = response.json()
+    if payload.get("error"):
+        raise HTTPException(status_code=502, detail=f"Deezer search failed: {payload['error'].get('message', 'Provider error')}")
+    items = payload.get("data", [])
     return items if isinstance(items, list) else []
 
 
@@ -1916,6 +1909,7 @@ def choose_deezer_candidate(candidates: List[dict], artist: str, album: str) -> 
     `score_music_match`'s 0-200 range: raises 404 if no candidate is a meaningful
     match, and 409 if the top two candidates are too close to disambiguate.
     """
+    album = metadata_lookup_title(album)
     if not candidates:
         raise HTTPException(status_code=404, detail=f'Could not find "{album}" by {artist} on Deezer.')
 
@@ -1945,7 +1939,7 @@ def choose_deezer_candidate(candidates: List[dict], artist: str, album: str) -> 
         if second_score >= 40 and (best_score - second_score) < 30:
             raise HTTPException(
                 status_code=409,
-                detail=f'Found multiple close matches for "{album}" by {artist} on Deezer. Please be more specific.',
+                detail=f'Found multiple close matches for "{album}" by {artist} on Deezer. Select a release from the album search in the editor.',
             )
 
     return best
@@ -1954,7 +1948,7 @@ def choose_deezer_candidate(candidates: List[dict], artist: str, album: str) -> 
 def rank_deezer_search_results(album: str, artist: str, limit: int = 12) -> List[dict]:
     """Return a simplified, ranked candidate list for picker UIs."""
     items = search_deezer_albums(album, artist)
-    ranked = sorted(items, key=lambda entry: score_music_match(entry, artist, album), reverse=True)
+    ranked = sorted(items, key=lambda entry: score_music_match(entry, artist, metadata_lookup_title(album)), reverse=True)
     results = []
     for entry in ranked[:limit]:
         entry_artist = entry.get("artist")
@@ -1992,8 +1986,10 @@ def fetch_music_album_data(album: str, artist: str, deezer_album_id: Optional[in
             detail_payload = detail_response.json()
             if isinstance(detail_payload, dict):
                 album_details = detail_payload
-        except Exception:
-            album_details = {}
+        except requests.RequestException as exc:
+            raise HTTPException(status_code=502, detail=f"Deezer album lookup failed: {exc}") from exc
+        if album_details.get("error"):
+            raise HTTPException(status_code=502, detail=f"Deezer album lookup failed: {album_details['error'].get('message', 'Provider error')}")
 
     cover_url = (
         album_details.get("cover_xl")
@@ -2035,7 +2031,7 @@ def fetch_music_album_data(album: str, artist: str, deezer_album_id: Optional[in
     elif isinstance(best_artist, dict):
         resolved_artist = best_artist.get("name", artist)
     return {
-        "title": album_details.get("title") or best.get("title", album),
+        "title": album if metadata_lookup_title(album) != album else album_details.get("title") or best.get("title", album),
         "artist": resolved_artist,
         "genre": genres[0] if genres else "",
         "release_date": release_date,
@@ -3170,6 +3166,8 @@ def launchbox_disc_section_titles(platform: Optional[str]) -> List[str]:
 
 def score_launchbox_candidate(candidate: dict, title: str, platform: str) -> int:
     """Score how well a LaunchBox search candidate matches the given title/platform."""
+    title = normalize_launchbox_match_title(title)
+    candidate = {**candidate, "title": normalize_launchbox_match_title(candidate["title"])}
     target_title = normalize_launchbox_key(title)
     target_title_loose = normalize_title_for_match(title)
     target_tokens = set(title_tokens(title))
@@ -3203,6 +3201,12 @@ def score_launchbox_candidate(candidate: dict, title: str, platform: str) -> int
     return candidate_score
 
 
+def normalize_launchbox_match_title(title: str) -> str:
+    normalized = normalize_title_for_match(metadata_lookup_title(title))
+    numerals = {"i": "1", "ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7", "viii": "8", "ix": "9", "x": "10"}
+    return " ".join(numerals.get(token, token) for token in normalized.split())
+
+
 def choose_launchbox_candidate(candidates: list, title: str, platform: str) -> dict:
     """Select the best matching candidate from LaunchBox search results.
 
@@ -3210,14 +3214,24 @@ def choose_launchbox_candidate(candidates: list, title: str, platform: str) -> d
     Raises HTTPException 409 if multiple candidates are too close to disambiguate.
     Returns the best matching candidate dict.
     """
-    target_title_loose = normalize_title_for_match(title)
+    target_title_loose = normalize_launchbox_match_title(title)
     target_platform = normalize_launchbox_key(platform)
+    target_numbers = re.findall(r"\b\d+\b", target_title_loose)
+    candidates = [
+        candidate for candidate in candidates
+        if normalize_launchbox_key(candidate.get("platform", ""))
+        and (target_platform in normalize_launchbox_key(candidate["platform"])
+             or normalize_launchbox_key(candidate["platform"]) in target_platform)
+        and (not target_numbers or re.findall(r"\b\d+\b", normalize_launchbox_match_title(candidate["title"])) == target_numbers)
+    ]
+    if not candidates:
+        raise HTTPException(status_code=404, detail=f'LaunchBox could not find "{title}" for {platform}.')
 
     def score(candidate: dict) -> int:
         return score_launchbox_candidate(candidate, title, platform)
 
     def is_exact_title_and_platform(candidate: dict) -> bool:
-        candidate_title_loose = normalize_title_for_match(candidate.get("title", ""))
+        candidate_title_loose = normalize_launchbox_match_title(candidate.get("title", ""))
         candidate_platform_key = normalize_launchbox_key(candidate.get("platform", ""))
         return (
             bool(candidate_title_loose)
@@ -3260,7 +3274,7 @@ def search_launchbox_candidates(title: str) -> list:
 
     Returns a list of dicts with "title", "platform", and "href" keys.
     """
-    search_url = f"https://gamesdb.launchbox-app.com/games/results?search={quote(title.strip().lower())}"
+    search_url = f"https://gamesdb.launchbox-app.com/games/results/{quote(title.strip(), safe='')}"
     search_response = requests.get(search_url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
     search_response.raise_for_status()
     search_soup = BeautifulSoup(search_response.text, "html.parser")
@@ -3285,12 +3299,18 @@ def search_launchbox_candidates(title: str) -> list:
 
 
 def resolve_launchbox_game_detail(title: str, platform: str) -> Tuple[str, BeautifulSoup, str, str]:
-    candidates = search_launchbox_candidates(title)
-
-    if not candidates:
-        raise HTTPException(status_code=404, detail=f'LaunchBox could not find "{title}".')
-
-    best_match = choose_launchbox_candidate(candidates, title, platform)
+    lookup_title = metadata_lookup_title(title)
+    roman_numbers = {"2": "II", "3": "III", "4": "IV", "5": "V", "6": "VI", "7": "VII", "8": "VIII", "9": "IX"}
+    roman_title = re.sub(r"\b[2-9]\b", lambda match: roman_numbers[match.group()], lookup_title)
+    queries = list(dict.fromkeys([title, lookup_title, roman_title]))
+    for query in queries:
+        candidates = search_launchbox_candidates(query)
+        try:
+            best_match = choose_launchbox_candidate(candidates, lookup_title, platform)
+            break
+        except HTTPException as exc:
+            if exc.status_code != 404 or query == queries[-1]:
+                raise
 
     detail_url = urljoin("https://gamesdb.launchbox-app.com", best_match["href"])
     detail_response = requests.get(detail_url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
@@ -3817,7 +3837,7 @@ def read_media(
     year_max: Optional[int] = None,
     players: Optional[int] = None,
     search: Optional[str] = None,
-) -> List[MediaItem]:
+) -> StreamingResponse:
     with Session(engine) as session:
         query = select(MediaItem)
         if category:
@@ -3844,7 +3864,19 @@ def read_media(
                 | (MediaItem.tags.ilike(like_term))
                 | (MediaItem.notes.ilike(like_term))
             )
-        return session.exec(query).all()
+        def stream_items() -> Iterator[bytes]:
+            with Session(engine) as stream_session:
+                items = stream_session.exec(query.execution_options(yield_per=1))
+                yield b"["
+                first = True
+                for item in items:
+                    if not first:
+                        yield b","
+                    yield item.json().encode("utf-8")
+                    first = False
+                yield b"]"
+
+        return StreamingResponse(stream_items(), media_type="application/json")
 
 @app.get("/api/media/{item_id}", response_model=MediaItem)
 def read_media_item(item_id: int) -> MediaItem:

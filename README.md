@@ -17,6 +17,10 @@ Small freeware-style app for managing a physical game and music collection.
 
 ## Recent Updates
 
+- Fetch lookups use LaunchBox's current path-based search, require the requested console and sequel number, and retry physical-copy labels against the base title. Album lookups omit physical edition labels without renaming stored copies.
+- Deezer can return multiple releases of the same album. For a multiple-match error, open the album editor and select a release from the album search suggestions; the app does not guess a release.
+- Collection responses stream the same JSON array one item at a time. LaunchBox metadata downloads and XML expansion are limited to 64 MiB and parsed incrementally to protect the small backend instance from memory exhaustion.
+
 - 💰 **Pricing system** — per-item price data fetched from PriceCharting (games: Loose / CIB / New) and Discogs (music: Standard / Limited Ed.); prices stored in `price_data_json` on each MediaItem with `price_last_fetched_at` timestamp. Background auto-refresh every 6 hours (configurable).
 - 🛠️ **Fetch Tools** — Admin Hub fetch tools cover Game Art, Game Details, Game Price, Album Art, Album Details, and Album Price. Each tool supports "Fetch Empty Only" or "Re-fetch All"; game tools can target all libraries + wish list or a single console library; live progress, status, and error display are included.
 - 💲 **Collection cost icons** — dollar icon in console-select toolbar shows total CIB value of all owned games (all platforms, no wish lists); library toolbar icon shows CIB or Standard-edition total for the current view. Hover to reveal the label.

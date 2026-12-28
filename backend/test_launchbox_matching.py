@@ -1,6 +1,7 @@
 import unittest
 import io
 import zipfile
+from unittest.mock import Mock, patch
 
 from bs4 import BeautifulSoup
 from fastapi import HTTPException
@@ -12,10 +13,73 @@ from main import (
     parse_launchbox_metadata_zip_entries,
     score_launchbox_candidate,
     section_images_from_titles,
+    search_launchbox_candidates,
+    resolve_launchbox_game_detail,
+    download_launchbox_metadata_url,
 )
 
 
 class LaunchboxCandidateSelectionTests(unittest.TestCase):
+    def test_matching_rejects_wrong_console_and_wrong_sequel(self):
+        for candidates, title in (
+            ([{"title": "Persona 4", "platform": "Nintendo Game Boy", "href": "/games/details/1"}], "Persona 4"),
+            ([{"title": "Star Wars: Battlefront", "platform": "Sony Playstation 2", "href": "/games/details/1"}], "Star Wars Battlefront 2"),
+        ):
+            with self.subTest(title=title), self.assertRaises(HTTPException) as context:
+                choose_launchbox_candidate(candidates, title, "PlayStation 2")
+            self.assertEqual(context.exception.status_code, 404)
+
+    def test_sequel_numbers_match_roman_numerals(self):
+        candidate = {"title": "Star Wars: Battlefront II", "platform": "Sony Playstation 2", "href": "/games/details/1"}
+        self.assertEqual(choose_launchbox_candidate([candidate], "Star Wars Battlefront 2", "PlayStation 2"), candidate)
+
+    def test_search_uses_current_path_and_encodes_title(self):
+        response = Mock(text='<a href="/games/details/1"><h3>Armored Core 3</h3><p>Sony Playstation 2</p></a>')
+        with patch("main.requests.get", return_value=response) as get:
+            candidates = search_launchbox_candidates("Armored Core 3")
+        self.assertEqual(get.call_args.args[0], "https://gamesdb.launchbox-app.com/games/results/Armored%20Core%203")
+        self.assertEqual(candidates[0]["title"], "Armored Core 3")
+
+    def test_physical_copy_label_retries_base_title_without_rewriting_it(self):
+        candidate = {"title": "Persona 4", "platform": "Sony Playstation 2", "href": "/games/details/1"}
+        response = Mock(text="<h1>Persona 4</h1>")
+        with patch("main.search_launchbox_candidates", side_effect=[[], [candidate]]) as search, patch(
+            "main.requests.get", return_value=response
+        ):
+            result = resolve_launchbox_game_detail("Persona 4 [Disc Only]", "PlayStation 2")
+        self.assertEqual(search.call_args_list[1].args, ("Persona 4",))
+        self.assertEqual(result[3], "Persona 4")
+
+    def test_metadata_download_stops_at_limit_and_closes_response(self):
+        response = Mock(headers={"content-type": "application/zip"})
+        response.iter_content.return_value = [b"1234", b"5678"]
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        with patch("main.requests.get", return_value=response), patch("main.LAUNCHBOX_METADATA_MAX_BYTES", 5):
+            with self.assertRaises(ValueError):
+                download_launchbox_metadata_url("https://example.test/metadata.zip", 30)
+        response.__exit__.assert_called_once()
+
+    def test_metadata_xml_rejects_oversized_expansion_before_parsing(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("Games.xml", "<LaunchBox>" + " " * 1000 + "</LaunchBox>")
+        with patch("main.LAUNCHBOX_METADATA_MAX_BYTES", 100):
+            with self.assertRaises(ValueError):
+                parse_launchbox_metadata_zip_entries(buffer.getvalue())
+
+    def test_streaming_metadata_keeps_nested_fields_and_discards_other_records(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("Games.xml", """<LaunchBox>
+                <Game><Title>First</Title><Details><Publisher>Publisher</Publisher></Details></Game>
+                <GameImage><FileName>unused.jpg</FileName></GameImage>
+                <Game><Title>Second</Title><Platform>PlayStation 2</Platform></Game>
+            </LaunchBox>""")
+        entries = parse_launchbox_metadata_zip_entries(buffer.getvalue())
+        self.assertEqual([item["title"] for item in entries], ["First", "Second"])
+        self.assertEqual(entries[0]["publishers"], ["Publisher"])
+
     def test_prefers_exact_title_and_platform(self):
         candidates = [
             {"title": "God of War", "platform": "PlayStation 2", "href": "/games/details/1"},

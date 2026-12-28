@@ -81,6 +81,19 @@ class MediaCrudTests(unittest.TestCase):
         missing_res = self.client.get(f"/api/media/{item_id}")
         self.assertEqual(missing_res.status_code, 404)
 
+    def test_collection_stream_preserves_filters_and_large_artwork(self):
+        title = f"Stream {uuid4()}"
+        image = "data:image/jpeg;base64," + "A" * 100000
+        created = self._create_item(title=title, cover_image=image).json()
+        try:
+            response = self.client.get("/api/media", params={"search": title, "category": "Games"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["content-type"], "application/json")
+            self.assertEqual(response.json(), [created])
+            self.assertEqual(self.client.get("/api/media", params={"search": title, "category": "Music"}).json(), [])
+        finally:
+            self.client.delete(f"/api/media/{created['id']}", headers=self.headers)
+
     def test_create_preserves_supplied_pricing_and_fetches_when_missing(self):
         price = '{"average":{"cib":{"value":39.5}}}'
         payload = {
