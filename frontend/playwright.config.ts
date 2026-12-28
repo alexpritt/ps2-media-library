@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const backendDir = path.resolve(__dirname, '..', 'backend');
-const venvPython = path.resolve(__dirname, '..', '.venv', 'Scripts', 'python.exe');
+const venvPython = process.platform === 'win32'
+  ? path.resolve(__dirname, '..', '.venv', 'Scripts', 'python.exe')
+  : path.resolve(__dirname, '..', '.venv', 'bin', 'python');
 const testDir = mkdtempSync(path.join(os.tmpdir(), 'ps2-media-library-e2e-'));
 const testDbPath = path.join(testDir, 'media.db');
 const backendPort = 18765;

@@ -1,7 +1,6 @@
 from pathlib import Path
 from typing import Dict, Iterator, List, Literal, Optional, Tuple
 from difflib import SequenceMatcher
-import secrets
 import base64
 import io
 import json
@@ -26,6 +25,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from bs4 import BeautifulSoup
 from sqlalchemy import text
 from sqlmodel import Field, Session, SQLModel, create_engine, select
+import admin_auth
 from music_releases import fetch_release, search_releases
 
 DATABASE_PATH = Path(os.getenv("DATABASE_PATH", str(Path(__file__).parent / "media.db")))
@@ -48,8 +48,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "foreverandalways2015")
-admin_tokens: Dict[str, bool] = {}
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
+admin_tokens = admin_auth.tokens
 
 
 def env_flag(name: str, default: bool = False) -> bool:
@@ -877,6 +877,12 @@ class WishlistTransferRecord(SQLModel, table=True):
     wishlist_id: str = Field(primary_key=True)
 
 
+class PriceJob(SQLModel, table=True):
+    item_id: int = Field(primary_key=True)
+    status: str = "queued"
+    message: Optional[str] = None
+
+
 class WishlistMediaTransfer(SQLModel):
     wishlistId: str = Field(min_length=1)
     wishlistKind: Literal["games", "music"]
@@ -987,6 +993,7 @@ def create_db_and_tables() -> None:
 
 def ensure_release_date_column() -> None:
     with engine.begin() as connection:
+        connection.execute(text("BEGIN IMMEDIATE"))
         columns = connection.execute(text("PRAGMA table_info(mediaitem)")).fetchall()
         has_release_date = any(column[1] == "release_date" for column in columns)
         if not has_release_date:
@@ -995,6 +1002,7 @@ def ensure_release_date_column() -> None:
 
 def ensure_rating_column() -> None:
     with engine.begin() as connection:
+        connection.execute(text("BEGIN IMMEDIATE"))
         columns = connection.execute(text("PRAGMA table_info(mediaitem)")).fetchall()
         has_rating = any(column[1] == "rating" for column in columns)
         if not has_rating:
@@ -1004,6 +1012,7 @@ def ensure_rating_column() -> None:
 
 def ensure_genres_column() -> None:
     with engine.begin() as connection:
+        connection.execute(text("BEGIN IMMEDIATE"))
         columns = connection.execute(text("PRAGMA table_info(mediaitem)")).fetchall()
         has_genres = any(column[1] == "genres" for column in columns)
         if not has_genres:
@@ -1017,6 +1026,7 @@ def ensure_genres_column() -> None:
 
 def ensure_cooperative_column() -> None:
     with engine.begin() as connection:
+        connection.execute(text("BEGIN IMMEDIATE"))
         columns = connection.execute(text("PRAGMA table_info(mediaitem)")).fetchall()
         has_cooperative = any(column[1] == "cooperative" for column in columns)
         if not has_cooperative:
@@ -1025,6 +1035,7 @@ def ensure_cooperative_column() -> None:
 
 def ensure_disc_image_column() -> None:
     with engine.begin() as connection:
+        connection.execute(text("BEGIN IMMEDIATE"))
         columns = connection.execute(text("PRAGMA table_info(mediaitem)")).fetchall()
         has_disc_image = any(column[1] == "disc_image" for column in columns)
         if not has_disc_image:
@@ -1033,6 +1044,7 @@ def ensure_disc_image_column() -> None:
 
 def ensure_spine_image_column() -> None:
     with engine.begin() as connection:
+        connection.execute(text("BEGIN IMMEDIATE"))
         columns = connection.execute(text("PRAGMA table_info(mediaitem)")).fetchall()
         has_spine_image = any(column[1] == "spine_image" for column in columns)
         if not has_spine_image:
@@ -1041,6 +1053,7 @@ def ensure_spine_image_column() -> None:
 
 def ensure_star_rating_columns() -> None:
     with engine.begin() as connection:
+        connection.execute(text("BEGIN IMMEDIATE"))
         columns = connection.execute(text("PRAGMA table_info(mediaitem)")).fetchall()
         column_names = {column[1] for column in columns}
         if "star_rating" not in column_names:
@@ -1053,6 +1066,7 @@ def ensure_star_rating_columns() -> None:
 
 def ensure_price_columns() -> None:
     with engine.begin() as connection:
+        connection.execute(text("BEGIN IMMEDIATE"))
         columns = connection.execute(text("PRAGMA table_info(mediaitem)")).fetchall()
         column_names = {column[1] for column in columns}
         if "price_data_json" not in column_names:
@@ -1063,6 +1077,7 @@ def ensure_price_columns() -> None:
 
 def ensure_wishlist_game_metadata_columns() -> None:
     with engine.begin() as connection:
+        connection.execute(text("BEGIN IMMEDIATE"))
         columns = connection.execute(text("PRAGMA table_info(wishlistgame)")).fetchall()
         column_names = {column[1] for column in columns}
         if "format" not in column_names:
@@ -1073,6 +1088,7 @@ def ensure_wishlist_game_metadata_columns() -> None:
 
 def ensure_system_case_type_column() -> None:
     with engine.begin() as connection:
+        connection.execute(text("BEGIN IMMEDIATE"))
         columns = connection.execute(text("PRAGMA table_info(gamesystem)")).fetchall()
         has_case_type = any(column[1] == "case_type" for column in columns)
         if not has_case_type:
@@ -1082,6 +1098,7 @@ def ensure_system_case_type_column() -> None:
 
 def ensure_system_appearance_preset_column() -> None:
     with engine.begin() as connection:
+        connection.execute(text("BEGIN IMMEDIATE"))
         columns = connection.execute(text("PRAGMA table_info(gamesystem)")).fetchall()
         has_appearance_preset = any(column[1] == "appearance_preset" for column in columns)
         if not has_appearance_preset:
@@ -1094,6 +1111,7 @@ def ensure_system_appearance_preset_column() -> None:
 
 def ensure_system_is_cartridge_inferred_column() -> None:
     with engine.begin() as connection:
+        connection.execute(text("BEGIN IMMEDIATE"))
         columns = connection.execute(text("PRAGMA table_info(gamesystem)")).fetchall()
         has_is_cartridge_inferred = any(column[1] == "is_cartridge_inferred" for column in columns)
         if not has_is_cartridge_inferred:
@@ -1103,6 +1121,7 @@ def ensure_system_is_cartridge_inferred_column() -> None:
 
 def ensure_system_display_order_column() -> None:
     with engine.begin() as connection:
+        connection.execute(text("BEGIN IMMEDIATE"))
         columns = connection.execute(text("PRAGMA table_info(gamesystem)")).fetchall()
         has_display_order = any(column[1] == "display_order" for column in columns)
         if not has_display_order:
@@ -1111,6 +1130,58 @@ def ensure_system_display_order_column() -> None:
             systems = connection.execute(text("SELECT id, name FROM gamesystem ORDER BY name ASC")).fetchall()
             for order, (system_id, _) in enumerate(systems):
                 connection.execute(text("UPDATE gamesystem SET display_order = :order WHERE id = :id"), {"order": order, "id": system_id})
+
+
+_migration_lock = threading.Lock()
+
+
+def schema_migrations() -> tuple:
+    return (
+        (1, ensure_release_date_column),
+        (2, ensure_rating_column),
+        (3, ensure_genres_column),
+        (4, ensure_cooperative_column),
+        (5, ensure_disc_image_column),
+        (6, ensure_spine_image_column),
+        (7, ensure_star_rating_columns),
+        (8, ensure_price_columns),
+        (9, ensure_wishlist_game_metadata_columns),
+        (10, ensure_system_case_type_column),
+        (11, ensure_system_appearance_preset_column),
+        (12, ensure_system_is_cartridge_inferred_column),
+        (13, ensure_system_display_order_column),
+    )
+
+
+def check_schema_compatibility() -> None:
+    with engine.connect() as connection:
+        exists = connection.execute(text(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migration'"
+        )).first()
+        if exists:
+            applied = {row[0] for row in connection.execute(text("SELECT version FROM schema_migration"))}
+            if applied - {version for version, _ in schema_migrations()}:
+                raise RuntimeError("The database was migrated by a newer application version.")
+
+
+def run_schema_migrations() -> None:
+    migrations = schema_migrations()
+    with _migration_lock:
+        with engine.begin() as connection:
+            connection.execute(text(
+                "CREATE TABLE IF NOT EXISTS schema_migration (version INTEGER PRIMARY KEY)"
+            ))
+            applied = {row[0] for row in connection.execute(text("SELECT version FROM schema_migration"))}
+        if applied - {version for version, _ in migrations}:
+            raise RuntimeError("The database was migrated by a newer application version.")
+        for version, migrate in migrations:
+            if version in applied:
+                continue
+            migrate()
+            with engine.begin() as connection:
+                connection.execute(
+                    text("INSERT INTO schema_migration (version) VALUES (:version)"), {"version": version}
+                )
 
 
 def normalize_game_title(title: str) -> str:
@@ -3629,11 +3700,7 @@ def find_cached_game_item(session: Session, title: str, platform: str, item_id: 
 
 
 def require_admin(authorization: Optional[str]) -> None:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Admin authorization required")
-    token = authorization.removeprefix("Bearer ").strip()
-    if not token or token not in admin_tokens:
-        raise HTTPException(status_code=401, detail="Invalid admin token")
+    admin_auth.require_admin(authorization)
 
 
 def normalize_system_id_slug(value: str) -> str:
@@ -3874,24 +3941,144 @@ def start_pricing_refresh_scheduler() -> None:
     thread.start()
 
 
+def process_next_price_job() -> bool:
+    with Session(engine) as session:
+        session.exec(text("BEGIN IMMEDIATE"))
+        job = session.exec(select(PriceJob).where(PriceJob.status == "queued").order_by(PriceJob.item_id)).first()
+        if not job:
+            session.commit()
+            return False
+        item = session.get(MediaItem, job.item_id)
+        if item is None:
+            session.delete(job)
+            session.commit()
+            return True
+        snapshot = item.dict()
+        job.status = "running"
+        job.message = None
+        session.add(job)
+        session.commit()
+
+    candidate = MediaItem(**snapshot)
+    message = None
+    try:
+        if not fetch_and_store_price_data_for_item(candidate, force=True):
+            message = "No price was available from the provider."
+    except Exception:
+        logger.exception("Price enrichment failed for item %s", snapshot["id"])
+        message = "The price provider failed. Retry when it is available."
+
+    with Session(engine) as session:
+        session.exec(text("BEGIN IMMEDIATE"))
+        job = session.get(PriceJob, snapshot["id"])
+        item = session.get(MediaItem, snapshot["id"])
+        if not job or job.status != "running":
+            session.commit()
+            return True
+        if item is None:
+            session.delete(job)
+        elif any(
+            getattr(item, field) != snapshot[field]
+            for field in ("title", "category", "platform", "artist", "notes", "price_data_json", "price_last_fetched_at")
+        ):
+            job.status = "superseded"
+            job.message = "The item changed before the price lookup completed."
+            session.add(job)
+        elif message:
+            job.status = "failed"
+            job.message = message
+            session.add(job)
+        else:
+            item.price_data_json = candidate.price_data_json
+            item.price_last_fetched_at = candidate.price_last_fetched_at
+            job.status = "done"
+            job.message = None
+            session.add(item)
+            session.add(job)
+        session.commit()
+    return True
+
+
+def recover_price_jobs() -> None:
+    with Session(engine) as session:
+        for job in session.exec(select(PriceJob).where(PriceJob.status == "running")).all():
+            job.status = "queued"
+            session.add(job)
+        session.commit()
+
+
+def price_job_loop() -> None:
+    needs_recovery = False
+    while True:
+        try:
+            if needs_recovery:
+                recover_price_jobs()
+                needs_recovery = False
+            if process_next_price_job():
+                continue
+        except Exception:
+            logger.exception("Price job worker failed")
+            needs_recovery = True
+        time.sleep(5)
+
+
+_price_job_worker_started = False
+
+
+def start_price_job_worker() -> None:
+    global _price_job_worker_started
+    if _price_job_worker_started or not ENABLE_PRICE_AUTO_REFRESH:
+        return
+    recover_price_jobs()
+    _price_job_worker_started = True
+    threading.Thread(target=price_job_loop, daemon=True, name="price-job-worker").start()
+
+
 @app.on_event("startup")
 def on_startup() -> None:
+    if not ADMIN_PASSWORD.strip():
+        raise RuntimeError("ADMIN_PASSWORD must be configured before starting the API")
+    check_schema_compatibility()
     create_db_and_tables()
-    ensure_release_date_column()
-    ensure_rating_column()
+    run_schema_migrations()
+    # Continue normalizing older entries created by clients that omit genres.
     ensure_genres_column()
-    ensure_cooperative_column()
-    ensure_disc_image_column()
-    ensure_spine_image_column()
-    ensure_star_rating_columns()
-    ensure_price_columns()
-    ensure_wishlist_game_metadata_columns()
-    ensure_system_case_type_column()
-    ensure_system_appearance_preset_column()
-    ensure_system_is_cartridge_inferred_column()
-    ensure_system_display_order_column()
     ensure_systems()
+    start_price_job_worker()
     start_pricing_refresh_scheduler()
+
+
+@app.get("/api/health")
+def health() -> dict:
+    with Session(engine) as session:
+        session.exec(text("SELECT 1"))
+    return {"status": "ok"}
+
+
+@app.get("/api/admin/price-jobs")
+def list_price_jobs(authorization: Optional[str] = Header(default=None)) -> List[PriceJob]:
+    require_admin(authorization)
+    with Session(engine) as session:
+        return session.exec(select(PriceJob).where(PriceJob.status != "done").order_by(PriceJob.item_id)).all()
+
+
+@app.post("/api/admin/price-jobs/{item_id}/retry")
+def retry_price_job(item_id: int, authorization: Optional[str] = Header(default=None)) -> PriceJob:
+    require_admin(authorization)
+    with Session(engine) as session:
+        session.exec(text("BEGIN IMMEDIATE"))
+        job = session.get(PriceJob, item_id)
+        if not job or not session.get(MediaItem, item_id):
+            raise HTTPException(status_code=404, detail="Price job not found")
+        if job.status not in {"failed", "superseded"}:
+            raise HTTPException(status_code=409, detail="Price job is not ready to retry")
+        job.status = "queued"
+        job.message = None
+        session.add(job)
+        session.commit()
+        session.refresh(job)
+        return job
+
 
 @app.get("/api/media", response_model=List[MediaItem])
 def read_media(
@@ -3953,32 +4140,24 @@ def read_media_item(item_id: int) -> MediaItem:
 
 
 @app.post("/api/admin/login")
-def admin_login(payload: AdminLoginRequest) -> dict:
-    if payload.password != ADMIN_PASSWORD:
-        raise HTTPException(status_code=401, detail="Invalid password")
-    token = secrets.token_urlsafe(32)
-    admin_tokens[token] = True
-    return {"token": token}
+def admin_login(payload: AdminLoginRequest, request: Request) -> dict:
+    client = request.client.host if request.client else "unknown"
+    return {"token": admin_auth.login(payload.password, ADMIN_PASSWORD, client)}
 
 
 @app.post("/api/admin/logout")
 def admin_logout(authorization: Optional[str] = Header(default=None)) -> dict:
-    require_admin(authorization)
-    token = authorization.removeprefix("Bearer ").strip()
-    if token in admin_tokens:
-        del admin_tokens[token]
+    admin_auth.logout(authorization)
     return {"success": True}
 
 @app.post("/api/media", response_model=MediaItem)
 def create_media_item(item: MediaItem, authorization: Optional[str] = Header(default=None)) -> MediaItem:
     require_admin(authorization)
     with Session(engine) as session:
-        if not item.price_data_json:
-            try:
-                fetch_and_store_price_data_for_item(item, force=True)
-            except Exception as exc:
-                logger.warning("Initial price fetch failed for new item '%s': %s", item.title, exc)
         session.add(item)
+        session.flush()
+        if not item.price_data_json:
+            session.add(PriceJob(item_id=item.id))
         session.commit()
         session.refresh(item)
         return item
@@ -3999,17 +4178,14 @@ def transfer_wishlist_media(
         if session.get(WishlistTransferRecord, record_key):
             raise HTTPException(status_code=409, detail="This wish list entry was already transferred. Check the library.")
 
-    if not item.price_data_json:
-        try:
-            fetch_and_store_price_data_for_item(item, force=True)
-        except Exception as exc:
-            logger.warning("Initial price fetch failed for new item '%s': %s", item.title, exc)
-
     with Session(engine) as session:
         session.exec(text("BEGIN IMMEDIATE"))
         if session.get(WishlistTransferRecord, record_key):
             raise HTTPException(status_code=409, detail="This wish list entry was already transferred. Check the library.")
         session.add(item)
+        session.flush()
+        if not item.price_data_json:
+            session.add(PriceJob(item_id=item.id))
         session.add(WishlistTransferRecord(wishlist_kind=transfer.wishlistKind, wishlist_id=transfer.wishlistId))
         session.commit()
         session.refresh(item)
@@ -4037,6 +4213,9 @@ def delete_media_item(item_id: int, authorization: Optional[str] = Header(defaul
         item = session.get(MediaItem, item_id)
         if not item:
             raise HTTPException(status_code=404, detail="Media item not found")
+        job = session.get(PriceJob, item_id)
+        if job:
+            session.delete(job)
         session.delete(item)
         session.commit()
         return {"success": True}

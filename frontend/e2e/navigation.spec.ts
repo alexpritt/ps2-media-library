@@ -1,5 +1,16 @@
 import { test, expect } from '@playwright/test';
 
+test('returning visitors can skip or replay the intro', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.addInitScript(() => localStorage.setItem('ps2-boot-visited', 'true'));
+  await page.route('**/ps2-intro.mov', route => route.fulfill({ status: 404 }));
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: 'Games', exact: true })).toBeVisible();
+  await expect(page.locator('.boot-video')).not.toHaveAttribute('src');
+  await page.getByRole('button', { name: 'Replay intro' }).click();
+  await expect(page.locator('.boot-video')).toHaveAttribute('src', /ps2-intro/);
+});
+
 test('rapid boot selections only navigate to the first choice', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   await page.goto('/');

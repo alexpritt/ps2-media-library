@@ -42,6 +42,26 @@ test.describe('admin auth', () => {
     await expect(page.getByRole('dialog', { name: 'System Manager' })).toBeVisible();
   });
 
+  test('shows failed price jobs and allows retry', async ({ page }) => {
+    let retried = false;
+    await page.route('**/api/admin/price-jobs', route => route.fulfill({
+      json: [{ item_id: 7, status: retried ? 'queued' : 'failed', message: retried ? null : 'Provider unavailable.' }],
+    }));
+    await page.route('**/api/admin/price-jobs/7/retry', route => {
+      retried = true;
+      return route.fulfill({ json: { item_id: 7, status: 'queued', message: null } });
+    });
+    await skipBootToConsole(page);
+    await page.locator('.admin-launch').click();
+    await page.locator('#admin-password').fill('test-admin-password');
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await page.getByText('Price enrichment jobs').click();
+    await page.getByRole('button', { name: 'Refresh job status' }).click();
+    await expect(page.getByText('Provider unavailable.', { exact: false })).toBeVisible();
+    await page.getByRole('button', { name: 'Retry item 7' }).click();
+    await expect(page.getByText('Item 7: queued')).toBeVisible();
+  });
+
   test('Escape closes Fetch Tools without closing the admin hub', async ({ page }) => {
     await skipBootToConsole(page);
     await page.locator('.admin-launch').click();

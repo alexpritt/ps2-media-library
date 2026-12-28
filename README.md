@@ -31,6 +31,7 @@ Unfinished follow-up work is tracked in [TODO.md](TODO.md).
 - Discogs music pricing requires a backend `DISCOGS_USER_TOKEN` and represents the **lowest asking price**, not sold prices. Multiple pressings require explicit selection rather than averaging unrelated editions. Guide/asking values do not fabricate sold ranges or historical movement; **Condition Premium** compares current conditions only.
 - Libraries support horizontal drag/swipe pagination alongside arrow buttons, retaining page bounds, normal item clicks, vertical scrolling and browser history. Quicker staggered entries and horizontally centered vinyl pop-outs support keyboard focus as well as hover.
 - Reduced-motion preferences disable decorative animation and skip video playback. Unavailable boot video falls back to a procedural, PS2-inspired menu background with usable library choices; an explicit Skip intro button remains available.
+- Returning visitors see the menu without downloading the intro; Replay intro is available unless reduced motion is enabled.
 - Browser regression tests now run in both Chromium and Firefox.
 
 - Fetch lookups use LaunchBox's current path-based search, require the requested console and sequel number, and retry physical-copy labels against the base title. Album lookups omit physical edition labels without renaming stored copies.
@@ -68,6 +69,7 @@ cd backend
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
+$env:ADMIN_PASSWORD = "choose-a-strong-password"
 python -m uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -98,7 +100,7 @@ Reload all old app tabs before editing local wish lists. The app attempts to rec
 If stored wish-list data is malformed, has missing names or titles, or has missing or duplicate IDs, the app leaves it untouched and blocks writes and transfers for that list in the current tab. Back up the browser site data, restore a valid list, and reload; copy any unsaved edits first. For a temporary console or music storage-write failure, keep the tab open, free space and retry storage, then save the retained draft again.
 
 Editing a game or music wish-list entry preserves its pricing and other metadata not exposed by the editor.
-Moving an entry into the collection retains its existing metadata and saved pricing; items without saved pricing still get an initial price lookup.
+Moving an entry into the collection retains its existing metadata and saved pricing. New items without pricing are saved immediately and receive a durable background price lookup; Admin Hub shows pending or failed jobs and allows retry. A result is not applied if the item or its price changed while the lookup was running. Jobs resume after a restart. The worker runs only when `ENABLE_PRICE_AUTO_REFRESH` is enabled and requires a single backend process.
 Transfers prevent concurrent submissions in the same tab and skip entries already confirmed as added in that tab. For transfers using the updated app, the server also records the wish-list ID in the same transaction as the owned item. A retry of that ID is rejected even after a reload or deletion of the owned item; check the library before removing the wish-list entry. To deliberately add it again after review, create a new wish-list entry. These records do not sync the browser-only console or music wish lists.
 This durable protection does not cover transfers sent by older tabs or transfers completed before this update. Always check the library after an unconfirmed result. Console and music transfers retain an entry if it changed before the coordinated removal.
 Bulk uploads are not protected against duplicate submissions. If a response is lost, the server errors, or a successful response is invalid, the result is unconfirmed: check the library before retrying that line. The app does not automatically retry another upload endpoint.
@@ -120,7 +122,7 @@ For browser tests, run `npm run test:e2e` from `frontend`. Install missing brows
 ## Environment Notes
 
 - Local dev uses the Vite proxy automatically. To point the dev server at a different backend, set `VITE_API_PROXY_TARGET`.
-- Set admin auth via `ADMIN_PASSWORD` or `ADMIN_PASSWORD_HASH`.
+- Set a strong `ADMIN_PASSWORD` as a backend-only secret; the API refuses to start without it. Admin sessions expire after 12 hours or on restart, and failed login attempts are temporarily limited per client address. Configure trusted proxy addressing and an edge rate limit when deploying behind a proxy; the in-process limit is not shared across instances.
 - Optional boot intro sources: `VITE_BOOT_INTRO_SRC` (full intro) and `VITE_BOOT_MOBILE_SRC` (lighter mobile fallback)
 - Optional `DISCOGS_USER_TOKEN`: a personal Discogs API token, configured on the backend only. It is sent only to `api.discogs.com`, never to PriceCharting, MusicBrainz or artwork hosts. Do not commit tokens or enter them into item forms.
 - To create a token, sign in to Discogs and open [Developer Settings](https://www.discogs.com/settings/developers), then generate a personal access token. Set it as the backend-only `DISCOGS_USER_TOKEN` secret (for Fly.io, use the app's Secrets settings; for local development, provide it only to the backend process). Do not use a `VITE_` variable, paste it into chat, or commit it.
@@ -137,10 +139,11 @@ Set `VITE_BOOT_MOBILE_SRC` to an existing, verified H.264/AAC MP4 so mobile and 
 - Backend: deploy `backend/` to Fly.io with `backend/fly.toml`
 - Persistent DB on Fly: mount volume and set `DATABASE_PATH=/data/media.db`
 - Keep local databases and environment files out of the backend Docker build context; the backend `.dockerignore` excludes them.
+- Startup applies recorded, resumable SQLite schema migrations. Back up the database before deploying; an older application refuses to open a database with newer recorded migrations. Run one backend process against the volume.
 
 ## Backups
 
-Back up the SQLite database separately from browser-local wish lists. Use SQLite's online backup API for a consistent database snapshot, or stop all writers before copying the database. Do not copy only a live database file while writes are occurring. Keep backups outside the application volume and verify a copy in a separate test instance before restoring. Before any restore, stop writers and preserve the current database too.
+Back up the SQLite database separately from browser-local wish lists. Run `python backend/backup_database.py <database-path> <new-backup-path>` to create an online snapshot and check its integrity. The destination must not already exist. Schedule it separately and copy backups off the application volume; this script does not schedule or upload them. Test a restore by using the same command to copy a backup to a new database path. Stop all writers and preserve the current database before replacing it with a verified restore. Do not copy only a live database file while writes are occurring.
 
 Console and music wish lists, browser-only game entries, and unsynced changes are stored in browser site data, not in the database backup. Before clearing it, changing browsers, or deploying the sync update, use the browser's developer tools to save the values of `ps2-console-wishlist`, `ps2-console-wishlist-coordinated-v1`, `ps2-music-wishlist`, `ps2-music-wishlist-coordinated-v1`, `ps2-game-wishlist`, and each `ps2-game-wishlist-change-*` key for the app's origin. The coordinated documents contain the current console and music entries and unresolved conflicts; the older keys are retained for migration and reconciliation. Do not include the admin token. Close app tabs and compare with current data before restoring saved values so newer edits are not overwritten.
 

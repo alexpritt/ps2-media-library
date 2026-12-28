@@ -144,6 +144,12 @@
     message: string;
   };
 
+  type PriceJob = {
+    item_id: number;
+    status: 'queued' | 'running' | 'failed' | 'superseded';
+    message: string | null;
+  };
+
   type FetchToolState = {
     running: boolean;
     runningAction: 'empty' | 'all' | null;
@@ -275,6 +281,7 @@
     MUSIC_WISHLIST_KEY, (value) => validateWishlistItems<WishlistMediaItem>(value, 'music'),
   );
   const DARK_MODE_KEY = 'ps2-dark-mode-enabled';
+  const BOOT_VISITED_KEY = 'ps2-boot-visited';
   const LOCAL_STAR_RATING_OVERRIDES_KEY = 'ps2-local-star-rating-overrides';
   const fetchToolEntries: Array<{ key: FetchToolKey; title: string; description: string }> = [
     { key: 'gameArt', title: 'Game Art', description: 'Fetch cover, spine, and disc art for games in libraries and wish lists.' },
@@ -329,6 +336,7 @@
   let bootMuted = true;  // true = muted until first user interaction
   let bootTextVisible = false;
   let bootError = false;
+  let returningIntroSkipped = localStorage.getItem(BOOT_VISITED_KEY) === 'true';
   let bootHover: Category = 'Games';
   let bootSoundIndicator = '';
   let bootSoundIndicatorVisible = false;
@@ -407,6 +415,10 @@
   let adminEditingId: number | null = null;
   let adminPassword = '';
   let adminBusy = false;
+  let priceJobs: PriceJob[] = [];
+  let priceJobsLoaded = false;
+  let priceJobsBusy = false;
+  let priceJobsError = '';
   let adminError = '';
   let adminMessage = '';
   let wishlistTransferError: { kind: WishlistKind; wishlistId: string; message: string } | null = null;
@@ -5585,7 +5597,7 @@
   }
 
   async function queueBootStart() {
-    if (reducedMotion) {
+    if (reducedMotion || returningIntroSkipped) {
       revealBootOptions();
       return;
     }
@@ -5605,6 +5617,21 @@
       if (tryBootVideoFailover()) return;
       revealBootOptions({ markError: true, resetStarted: true });
     }
+  }
+
+  async function replayBootIntro() {
+    if (reducedMotion) return;
+    returningIntroSkipped = false;
+    bootTextVisible = false;
+    bootError = false;
+    bootStarted = false;
+    bootResumeAtSix = false;
+    bootStartAt = 0;
+    bootSourceIndex = 0;
+    bootVideoSource = BOOT_VIDEO_SOURCES[0] ?? BOOT_VIDEO_SRC;
+    await tick();
+    bootVideoRef?.load();
+    void queueBootStart();
   }
 
   function isBootSpaceKey(event: KeyboardEvent) {
@@ -6423,7 +6450,11 @@
         signal: controller.signal,
       });
       if (!response.ok) {
-        adminError = 'Incorrect password.';
+        adminError = response.status === 401
+          ? 'Incorrect password.'
+          : response.status === 429
+            ? 'Too many login attempts. Please wait before trying again.'
+            : `Admin login failed (${response.status}). Please try again.`;
         return;
       }
       const data = await response.json();
@@ -6442,6 +6473,42 @@
     } finally {
       clearTimeout(timeoutId);
       adminBusy = false;
+    }
+  }
+
+  async function loadPriceJobs() {
+    priceJobsBusy = true;
+    priceJobsError = '';
+    try {
+      const response = await fetch(apiPath('/api/admin/price-jobs'), {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (!response.ok) throw new Error(`Request failed (${response.status}).`);
+      priceJobs = await response.json() as PriceJob[];
+      priceJobsLoaded = true;
+    } catch (error) {
+      console.error('Could not load price jobs:', error);
+      priceJobsError = 'Could not load price jobs. Check your connection and admin session, then retry.';
+    } finally {
+      priceJobsBusy = false;
+    }
+  }
+
+  async function retryPriceJob(itemId: number) {
+    priceJobsBusy = true;
+    priceJobsError = '';
+    try {
+      const response = await fetch(apiPath(`/api/admin/price-jobs/${itemId}/retry`), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (!response.ok) throw new Error(`Retry failed (${response.status}).`);
+      await loadPriceJobs();
+    } catch (error) {
+      console.error('Could not retry price job:', error);
+      priceJobsError = 'Could not retry the price job. Refresh the list and try again.';
+    } finally {
+      priceJobsBusy = false;
     }
   }
 
@@ -6686,6 +6753,7 @@
   }
 
   onMount(() => {
+    localStorage.setItem(BOOT_VISITED_KEY, 'true');
     const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
     const updateMotion = () => {
       reducedMotion = motionQuery.matches;
@@ -7165,10 +7233,10 @@
     <video
       bind:this={bootVideoRef}
       class="boot-video"
-      class:boot-video--unavailable={bootError || reducedMotion}
-      src={bootVideoSource}
-      autoplay={!reducedMotion}
-      preload={BOOT_VIDEO_PRELOAD}
+      class:boot-video--unavailable={bootError || reducedMotion || returningIntroSkipped}
+      src={returningIntroSkipped ? undefined : bootVideoSource}
+      autoplay={!reducedMotion && !returningIntroSkipped}
+      preload={returningIntroSkipped ? 'none' : BOOT_VIDEO_PRELOAD}
       muted={bootMuted}
       playsinline
       on:loadedmetadata={() => {
@@ -7237,7 +7305,7 @@
       <track kind="captions" srclang="en" label="English" src="/ps2-intro.en.vtt" />
     </video>
 
-    {#if bootError || reducedMotion}
+    {#if bootError || reducedMotion || returningIntroSkipped}
       <div class="boot-os-backdrop" aria-hidden="true">
         {#each [44, 72, 36, 90, 58, 80] as height, index}
           <span style="--tower-height: {height}%; --tower-index: {index};"></span>
@@ -7272,6 +7340,9 @@
         <button type="button" class="boot-option" on:mouseenter={() => (bootHover = 'Music')} on:click={() => handleBootPick('Music')}>
           <span class="boot-option-main">Music</span>
         </button>
+        {#if returningIntroSkipped && !reducedMotion}
+          <button type="button" class="boot-skip-button" on:click|stopPropagation={replayBootIntro}>Replay intro</button>
+        {/if}
       </div>
     {/if}
 
@@ -8444,6 +8515,26 @@
               <p>Run art/details fetch jobs for libraries and wish lists with progress and error tracking.</p>
             </button>
           </div>
+
+          <details>
+            <summary>Price enrichment jobs</summary>
+            <p>New items are saved immediately; pricing is fetched separately.</p>
+            <button type="button" disabled={priceJobsBusy} on:click={loadPriceJobs}>Refresh job status</button>
+            {#if priceJobsError}<p class="admin-error" role="alert">{priceJobsError}</p>{/if}
+            {#if priceJobsLoaded && priceJobs.length === 0}<p>No pending or failed price jobs.</p>{/if}
+            {#if priceJobs.length}
+              <ul>
+                {#each priceJobs as job (job.item_id)}
+                  <li>
+                    Item {job.item_id}: {job.status}{job.message ? ` — ${job.message}` : ''}
+                    {#if job.status === 'failed' || job.status === 'superseded'}
+                      <button type="button" disabled={priceJobsBusy} on:click={() => retryPriceJob(job.item_id)}>Retry item {job.item_id}</button>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </details>
 
           <div class="admin-actions">
             <button type="button" class="ghost" on:click={adminLogout}>Log Out</button>

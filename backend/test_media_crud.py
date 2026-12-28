@@ -122,7 +122,7 @@ class MediaCrudTests(unittest.TestCase):
         finally:
             self.client.delete(f"/api/media/{created['id']}", headers=self.headers)
 
-    def test_create_preserves_supplied_pricing_and_fetches_when_missing(self):
+    def test_create_preserves_supplied_pricing_and_queues_when_missing(self):
         price = '{"average":{"cib":{"value":39.5}}}'
         payload = {
             "title": "Pricing Transfer Test",
@@ -143,8 +143,10 @@ class MediaCrudTests(unittest.TestCase):
             payload["price_data_json"] = None
             response = self.client.post("/api/media", json=payload, headers=self.headers)
             self.assertEqual(response.status_code, 200)
-            fetch.assert_called_once()
-            self.assertTrue(fetch.call_args.kwargs["force"])
+            fetch.assert_not_called()
+            with Session(main.engine) as session:
+                job = session.get(main.PriceJob, response.json()["id"])
+                self.assertEqual(job.status, "queued")
             self.client.delete(f"/api/media/{response.json()['id']}", headers=self.headers)
 
     def test_wishlist_transfer_retries_do_not_create_duplicates(self):

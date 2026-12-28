@@ -79,7 +79,7 @@ class VinylReleaseTests(unittest.TestCase):
             self.assertEqual(get.call_count, 2)
 
     def test_release_search_outages_are_reported_without_empty_success(self):
-        main.admin_tokens["release-search-token"] = True
+        main.admin_tokens["release-search-token"] = float("inf")
         try:
             for error in [requests.Timeout("timeout"), HTTPException(status_code=503, detail="provider refused request")]:
                 with self.subTest(error=type(error).__name__), patch.object(main, "pricing_get", side_effect=error):
@@ -93,7 +93,7 @@ class VinylReleaseTests(unittest.TestCase):
             main.admin_tokens.pop("release-search-token", None)
 
     def test_release_metadata_outages_are_reported_without_partial_success(self):
-        main.admin_tokens["release-data-token"] = True
+        main.admin_tokens["release-data-token"] = float("inf")
         try:
             for error in [requests.Timeout("timeout"), HTTPException(status_code=503, detail="provider refused request")]:
                 with self.subTest(error=type(error).__name__), patch.object(main, "pricing_get", side_effect=error):
@@ -194,7 +194,7 @@ class VinylReleaseTests(unittest.TestCase):
 
     def test_preview_returns_selected_release_result_without_persisting(self):
         notes = f"Release: https://musicbrainz.org/release/{self.release_id}"
-        main.admin_tokens["preview-token"] = True
+        main.admin_tokens["preview-token"] = float("inf")
         try:
             with patch.object(main, "fetch_release", return_value={
                 "images": [], "release_date": "2021-01-02", "status_note": "No front art."
@@ -210,7 +210,7 @@ class VinylReleaseTests(unittest.TestCase):
         self.assertEqual(result["status_note"], "No front art.")
 
     def test_explicit_digital_lookup_does_not_replace_selected_pressing_art_or_dates(self):
-        main.admin_tokens["pressing-token"] = True
+        main.admin_tokens["pressing-token"] = float("inf")
         try:
             with patch.object(main, "fetch_music_album_data", return_value={
                 "genre": "Electronic", "coverImage": "digital-cover",
@@ -308,7 +308,7 @@ class DeezerMusicDataTests(unittest.TestCase):
         self.assertEqual(data["coverImage"], "data:image/jpeg;base64,abc")
 
     def test_fetch_music_data_endpoint_trims_inputs(self):
-        main.admin_tokens["unit-test-token"] = True
+        main.admin_tokens["unit-test-token"] = float("inf")
         auth_header = "Bearer " + "unit-test-token"
         try:
             with patch.object(
@@ -327,7 +327,7 @@ class DeezerMusicDataTests(unittest.TestCase):
         self.assertEqual(data["title"], "Discovery")
 
     def test_fetch_wishlist_price_data_returns_price_fields_for_music_item(self):
-        main.admin_tokens["unit-test-token"] = True
+        main.admin_tokens["unit-test-token"] = float("inf")
         auth_header = "Bearer " + "unit-test-token"
         try:
             with patch.object(

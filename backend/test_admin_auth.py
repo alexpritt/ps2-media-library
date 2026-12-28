@@ -1,7 +1,10 @@
 import unittest
+from unittest.mock import patch
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+import admin_auth
 import main
 
 
@@ -14,6 +17,9 @@ class AdminAuthTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.client_cm.__exit__(None, None, None)
+
+    def setUp(self):
+        admin_auth._failures.clear()
 
     def test_login_success_returns_token(self):
         res = self.client.post("/api/admin/login", json={"password": main.ADMIN_PASSWORD})
@@ -55,6 +61,34 @@ class AdminAuthTests(unittest.TestCase):
             headers=headers,
         )
         self.assertEqual(res.status_code, 401)
+
+    def test_api_refuses_to_start_without_password(self):
+        with patch.object(main, "ADMIN_PASSWORD", ""):
+            with self.assertRaisesRegex(RuntimeError, "ADMIN_PASSWORD"):
+                main.on_startup()
+
+    def test_sessions_expire(self):
+        with patch.object(admin_auth.time, "monotonic", return_value=100):
+            token = admin_auth.login("password", "password", "expiry-test")
+        with patch.object(admin_auth.time, "monotonic", return_value=100 + admin_auth.SESSION_SECONDS):
+            with self.assertRaises(HTTPException) as caught:
+                admin_auth.require_admin(f"Bearer {token}")
+        self.assertEqual(caught.exception.status_code, 401)
+        self.assertNotIn(token, admin_auth.tokens)
+
+    def test_login_limit_expires_and_is_scoped_to_client(self):
+        with patch.object(admin_auth.time, "monotonic", return_value=100):
+            for _ in range(admin_auth.LOGIN_ATTEMPTS):
+                with self.assertRaises(HTTPException) as caught:
+                    admin_auth.login("wrong", "password", "blocked-client")
+                self.assertEqual(caught.exception.status_code, 401)
+            with self.assertRaises(HTTPException) as caught:
+                admin_auth.login("password", "password", "blocked-client")
+            self.assertEqual(caught.exception.status_code, 429)
+            self.assertIn("Retry-After", caught.exception.headers)
+            self.assertTrue(admin_auth.login("password", "password", "other-client"))
+        with patch.object(admin_auth.time, "monotonic", return_value=100 + admin_auth.LOGIN_WINDOW_SECONDS):
+            self.assertTrue(admin_auth.login("password", "password", "blocked-client"))
 
 
 if __name__ == "__main__":

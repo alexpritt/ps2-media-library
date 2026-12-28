@@ -33,7 +33,7 @@ class PublicPricingAdapterTests(unittest.TestCase):
         main.admin_tokens.pop("pricing-adapter-test", None)
 
     def test_exact_product_fetch_reads_public_page_without_search(self):
-        main.admin_tokens["pricing-adapter-test"] = True
+        main.admin_tokens["pricing-adapter-test"] = float("inf")
         with patch.object(main, "pricing_get", return_value=provider_response(self.product_url, self.product_html)), patch.object(
             main, "find_pricecharting_product_candidates", side_effect=AssertionError("must not search")
         ):
@@ -153,7 +153,7 @@ class PublicPricingAdapterTests(unittest.TestCase):
 
 class PriceFetchToolEndpointTests(unittest.TestCase):
     def test_fetch_game_price_data_endpoint_trims_inputs(self):
-        main.admin_tokens["unit-test-token"] = True
+        main.admin_tokens["unit-test-token"] = float("inf")
         auth_header = "Bearer " + "unit-test-token"
         try:
             with patch.object(
@@ -184,7 +184,7 @@ class PriceFetchToolEndpointTests(unittest.TestCase):
         )
 
     def test_fetch_music_price_data_endpoint_trims_inputs(self):
-        main.admin_tokens["unit-test-token"] = True
+        main.admin_tokens["unit-test-token"] = float("inf")
         auth_header = "Bearer " + "unit-test-token"
         try:
             with patch.object(
@@ -215,7 +215,7 @@ class PriceFetchToolEndpointTests(unittest.TestCase):
         )
 
     def test_fetch_game_price_data_endpoint_requires_platform(self):
-        main.admin_tokens["unit-test-token"] = True
+        main.admin_tokens["unit-test-token"] = float("inf")
         auth_header = "Bearer " + "unit-test-token"
         try:
             with self.assertRaises(HTTPException) as context:
