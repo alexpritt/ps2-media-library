@@ -157,7 +157,7 @@
     activity: FetchToolActivityEntry[];
   };
 
-  const ZOOM_TRANSITION_MS = 900;
+  const ZOOM_TRANSITION_MS = 520;
   const configuredApiBaseUrl = (import.meta.env.VITE_API_BASE_URL || '').trim();
   const isLocalPreviewHost = typeof window !== 'undefined'
     && /^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
@@ -729,7 +729,7 @@
     ? allMediaLoadState === 'loading' ? 'LOADING' : 'UNAVAILABLE'
     : formatCurrencyCompact(consoleOwnedGamesCostTotal)}`;
   $: libraryGridKey = `${libraryView}-${category ?? ''}-${selectedConsole ?? ''}-${librarySearch.trim().toLowerCase()}-${libraryPlayersFilter ?? 'all'}-${libraryStarFilter ?? 'all'}-${page}`;
-  $: showEmptyGamesState = category === 'Games' && !libraryLoading && !libraryLoadError && filteredMedia.length === 0;
+  $: libraryHasFilters = !!librarySearch.trim() || libraryPlayersFilter !== null || libraryStarFilter !== null;
   $: selectedCategory = { category: category ?? 'Games', platform: selectedConsole ?? activeConsole.name };
   $: filteredMedia = (() => {
     const q = librarySearch.trim().toLowerCase();
@@ -5606,7 +5606,7 @@
 
     void transitionTo(
       { stage: 'library', category: 'Games', console: consoleName, itemId: null, page: 0 },
-      { fadeMs: 1050, audioFadeMs: 700, zoomConsole: consoleName },
+      { fadeMs: ZOOM_TRANSITION_MS, audioFadeMs: ZOOM_TRANSITION_MS, zoomConsole: consoleName },
     );
   }
 
@@ -5620,7 +5620,7 @@
     launchItemId = item.id;
     void transitionTo(
       { stage: 'details', category, console: selectedConsole, itemId: item.id, page },
-      { fadeMs: 900, zoomItemId: item.id },
+      { fadeMs: ZOOM_TRANSITION_MS, zoomItemId: item.id },
     );
   }
 
@@ -7360,6 +7360,11 @@
           </div>
         {/if}
         <div class="console-grid">
+          {#if consolePageItems.length === 0}
+            <div class="library-empty-state" aria-live="polite">
+              <p class="library-empty-text">{libraryView === 'wishlist' ? 'No consoles on this wish list yet.' : 'No consoles in your library yet.'}</p>
+            </div>
+          {/if}
           {#each consolePageItems as console, index}
             <button
               type="button"
@@ -7459,6 +7464,8 @@
                   class:is-active={libraryPlayersFilter !== null}
                   on:click={() => { playersDropdownOpen = !playersDropdownOpen; starDropdownOpen = false; }}
                   aria-label="Filter by player count"
+                  aria-expanded={playersDropdownOpen}
+                  aria-haspopup="menu"
                 >
                   <span class="players-filter-inner">
                     <img src="/controller-icon.svg" alt="" class="controller-icon" aria-hidden="true" />
@@ -7498,6 +7505,8 @@
                 class:is-active={libraryStarFilter !== null}
                 on:click={() => { starDropdownOpen = !starDropdownOpen; playersDropdownOpen = false; }}
                 aria-label="Filter by star rating"
+                aria-expanded={starDropdownOpen}
+                aria-haspopup="menu"
               >
                 <span class="star-filter-inner">
                   {#if libraryStarFilter !== null}
@@ -7535,6 +7544,8 @@
                 data-hover-label="SEARCH"
                 on:click={toggleLibrarySearch}
                 aria-label="Toggle search"
+                aria-expanded={librarySearchOpen}
+                aria-controls="library-search"
               >
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <circle cx="11" cy="11" r="6" fill="none" stroke="currentColor" stroke-width="2"></circle>
@@ -7543,9 +7554,12 @@
               </button>
               <input
                 bind:this={librarySearchInput}
+                id="library-search"
                 type="search"
                 class="library-search"
                 class:is-open={librarySearchOpen}
+                aria-label="Search library"
+                tabindex={librarySearchOpen ? 0 : -1}
                 placeholder="Search title, genre, year..."
                 bind:value={librarySearch}
                 on:input={resetLibraryPage}
@@ -7618,13 +7632,25 @@
                 <p class="library-empty-text" role="alert">{libraryLoadError}</p>
                 <button type="button" class="library-retry" on:click={() => loadMedia()}>Retry</button>
               </div>
-            {:else if showEmptyGamesState}
+            {:else if filteredMedia.length === 0}
               <div class="library-empty-state" aria-live="polite">
                 <div class="memory-card-wrap" aria-hidden="true">
                   <img src="/memory-card-logo.svg" alt="" class="memory-card-logo" draggable="false" />
                   <span class="memory-card-question">?</span>
                 </div>
-                <p class="library-empty-text">{libraryView === 'wishlist' ? 'No games on this wish list yet...' : 'No games found on memory card...'}</p>
+                {#if libraryHasFilters}
+                  <p class="library-empty-text">No titles match your search or filters.</p>
+                  <button type="button" class="library-retry" on:click={() => {
+                    librarySearch = '';
+                    libraryPlayersFilter = null;
+                    libraryStarFilter = null;
+                    resetLibraryPage();
+                  }}>Clear search and filters</button>
+                {:else if category === 'Games'}
+                  <p class="library-empty-text">{libraryView === 'wishlist' ? 'No games on this wish list yet...' : 'No games found on memory card...'}</p>
+                {:else}
+                  <p class="library-empty-text">{libraryView === 'wishlist' ? 'No albums on this wish list yet.' : 'No albums in your library yet.'}</p>
+                {/if}
               </div>
             {:else}
               {#each filteredMedia.slice(page * itemsPerPage, page * itemsPerPage + itemsPerPage) as item, index}
