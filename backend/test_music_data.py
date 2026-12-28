@@ -48,12 +48,36 @@ class VinylReleaseTests(unittest.TestCase):
     def test_discogs_release_notes_are_included_with_source_attribution(self):
         release = {
             "title": "Discovery", "year": 2001, "country": "UK", "notes": "  Original 2001 pressing.  ",
-            "artists": [{"name": "Daft Punk"}], "tracklist": [], "labels": [], "formats": [],
+            "artists": [{"name": "Daft Punk"}], "tracklist": [], "labels": [],
+            "styles": ["House", "Synth-pop"], "genres": ["Electronic"],
+            "formats": [{"name": "Vinyl", "text": "Blue", "descriptions": ["LP", "Limited Edition"]}],
         }
         with patch.object(main, "pricing_get", return_value=FakeResponse(release)) as get:
             result = music_releases.fetch_release("123", "discogs", main.pricing_get)
         get.assert_called_once_with("https://api.discogs.com/releases/123")
         self.assertIn("Release notes (Discogs):\nOriginal 2001 pressing.", result["notes"])
+        self.assertEqual(result["genre"], "House, Synth-pop, Electronic")
+        self.assertEqual(result["suggested_tags"], ["Blue", "Limited Edition", "Original 2001 pressing"])
+        self.assertIn("Limited Edition", result["edition"])
+
+    def test_discogs_search_includes_edition_catalog_and_page(self):
+        response = FakeResponse({"results": [{
+            "id": 123, "title": "Daft Punk - Discovery", "year": 2001, "country": "UK",
+            "format": ["Vinyl", "LP", "Blue"], "label": ["Virgin"], "catno": "V123",
+        }]})
+        with patch.object(main, "pricing_get", return_value=response) as get:
+            result = music_releases.search_releases("Discovery", "Daft Punk", "discogs", get, page=2)
+        self.assertEqual(get.call_args.kwargs["params"]["page"], 2)
+        self.assertEqual(result[0]["edition"], "Vinyl, LP, Blue")
+        self.assertEqual((result[0]["label"], result[0]["catalog_number"]), ("Virgin", "V123"))
+
+    def test_music_fetch_updates_both_genre_fields_without_discarding_populated_genres(self):
+        item = main.MediaItem(title="Album", artist="Artist", category="Music", genre="Rock", genres="Rock, Indie Rock")
+        with patch.object(main, "fetch_music_album_data", return_value={"genre": "House, Electronic"}):
+            main.process_fetch_tool_music_item(item, "details", False)
+            self.assertEqual((item.genre, item.genres), ("Rock", "Rock, Indie Rock"))
+            main.process_fetch_tool_music_item(item, "details", True)
+            self.assertEqual((item.genre, item.genres), ("House", "House, Electronic"))
 
     def test_missing_release_art_is_explicit_not_base_album_fallback(self):
         response = requests.Response()
@@ -119,7 +143,7 @@ class VinylReleaseTests(unittest.TestCase):
         ]})) as get:
             result = music_releases.search_releases("Discovery", "Daft Punk", "musicbrainz", get)
         self.assertEqual(result[0]["edition"], "blue vinyl")
-        self.assertIn("format:vinyl", get.call_args.kwargs["params"]["query"])
+        self.assertIn('format:"12\\" Vinyl"', get.call_args.kwargs["params"]["query"])
         self.assertEqual(main.metadata_lookup_title("Discovery [Limited Blue Vinyl]"), "Discovery")
 
     def test_digital_track_listing_fills_blank_notes_but_preserves_existing_pressing_notes(self):

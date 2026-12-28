@@ -903,7 +903,7 @@ test('editing a music wish-list entry retains local-only metadata and pricing', 
   const created = await page.evaluate(() => JSON.parse(localStorage.getItem('ps2-music-wishlist-coordinated-v1') || 'null').items
     .find((item: { title: string }) => item.title === 'New Album'));
   expect(created).toMatchObject({
-    platform: null, genres: null, publisher: null, format: null, region: null, tags: null,
+    platform: null, genre: 'Rock', genres: 'Rock', publisher: null, format: null, region: null, tags: null,
     price_data_json: null, price_last_fetched_at: null,
   });
 });

@@ -1,15 +1,60 @@
 import { test, expect } from '@playwright/test';
 
-test('returning visitors can skip or replay the intro', async ({ page }) => {
-  await page.emulateMedia({ reducedMotion: 'no-preference' });
-  await page.addInitScript(() => localStorage.setItem('ps2-boot-visited', 'true'));
-  await page.route('**/ps2-intro.mov', route => route.fulfill({ status: 404 }));
-  await page.goto('/');
-  await expect(page.getByRole('button', { name: 'Games', exact: true })).toBeVisible();
-  await expect(page.locator('.boot-video')).not.toHaveAttribute('src');
-  await page.getByRole('button', { name: 'Replay intro' }).click();
-  await expect(page.locator('.boot-video')).toHaveAttribute('src', /ps2-intro/);
-});
+for (const returning of [false, true]) {
+  test(`${returning ? 'returning' : 'first-time'} visitors start boot video at the correct time`, async ({ page }) => {
+    let releaseVideo = () => {};
+    const gate = new Promise<void>(resolve => { releaseVideo = resolve; });
+    await page.route('**/ps2-intro.mov', async route => {
+      await gate;
+      await route.abort();
+    });
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await page.addInitScript((isReturning) => {
+      if (isReturning) localStorage.setItem('ps2-boot-visited', 'true');
+      const positions = new WeakMap<HTMLMediaElement, number>();
+      const plays: number[] = [];
+      (window as Window & { bootTestPlays: number[] }).bootTestPlays = plays;
+      Object.defineProperty(HTMLMediaElement.prototype, 'readyState', { configurable: true, get: () => 4 });
+      Object.defineProperty(HTMLMediaElement.prototype, 'currentTime', {
+        configurable: true,
+        get() { return positions.get(this) ?? 0; },
+        set(value: number) { positions.set(this, value); },
+      });
+      HTMLMediaElement.prototype.play = function () {
+        plays.push(this.currentTime);
+        setTimeout(() => this.dispatchEvent(new Event('timeupdate')), 0);
+        return Promise.resolve();
+      };
+    }, returning);
+    try {
+      await page.goto('/', { waitUntil: 'domcontentloaded' });
+      const plays = () => page.evaluate(() => (window as Window & { bootTestPlays: number[] }).bootTestPlays);
+      await expect.poll(plays).not.toEqual([]);
+      expect((await plays())[0]).toBe(returning ? 6 : 0);
+      await expect(page.locator('.boot-video')).toHaveAttribute('src', /ps2-intro/);
+      await expect(page.locator('.boot-os-backdrop')).toHaveCount(0);
+      if (!returning) {
+        await expect(page.getByRole('button', { name: 'Games', exact: true })).toHaveCount(0);
+        await page.locator('.boot-video').evaluate((video: HTMLVideoElement) => {
+          video.currentTime = 9;
+          video.dispatchEvent(new Event('timeupdate'));
+        });
+        await expect(page.getByRole('button', { name: 'Games', exact: true })).toBeVisible();
+        await page.reload({ waitUntil: 'domcontentloaded' });
+        await expect.poll(plays).not.toEqual([]);
+        expect((await plays())[0]).toBe(6);
+      }
+      await expect(page.getByRole('button', { name: 'Music', exact: true })).toBeVisible();
+      await page.getByRole('button', { name: 'Music', exact: true }).click();
+      await expect(page.locator('.library-screen')).toBeVisible();
+      await page.goBack({ waitUntil: 'domcontentloaded' });
+      await expect.poll(async () => (await plays()).slice(-1)[0]).toBe(6);
+      await expect(page.getByRole('button', { name: 'Games', exact: true })).toBeVisible();
+    } finally {
+      releaseVideo();
+    }
+  });
+}
 
 test('rapid boot selections only navigate to the first choice', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'no-preference' });
@@ -194,7 +239,7 @@ test('unsupported boot video falls back to usable library choices', async ({ pag
   await page.goto('/');
   await page.locator('.boot-video').dispatchEvent('error', { bubbles: false });
   await expect(page.getByRole('button', { name: 'Games', exact: true })).toBeVisible();
-  await expect(page.locator('.boot-os-backdrop')).toBeVisible();
+  await expect(page.locator('.boot-os-backdrop')).toHaveCount(0);
   await page.getByRole('button', { name: 'Music', exact: true }).click();
   await expect(page.locator('.library-screen')).toBeVisible();
 });

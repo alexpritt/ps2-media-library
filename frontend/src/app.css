@@ -5757,6 +5757,26 @@ select option {
   min-width: 0;
 }
 
+.admin-form > h3,
+.admin-step,
+.admin-field-hint,
+.release-picker {
+  grid-column: 1 / -1;
+}
+
+.admin-step {
+  margin: 14px 0 0;
+  padding-bottom: 8px;
+  color: var(--hud-yellow);
+  border-bottom: 1px solid rgba(150, 180, 255, 0.28);
+  font-weight: 700;
+}
+
+.admin-field-hint {
+  margin: -6px 0 0;
+  color: rgba(220, 235, 255, 0.8);
+}
+
 .systems-add-row {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) auto;
 }
@@ -5862,6 +5882,23 @@ select option {
   gap: 6px;
 }
 
+.release-tag-suggestions {
+  display: grid;
+  gap: 8px;
+  border: 1px solid rgba(150, 180, 255, 0.28);
+  border-radius: 8px;
+}
+
+.release-picker .release-tag-suggestions label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.release-tag-suggestions input {
+  width: auto;
+}
+
 .release-results {
   display: grid;
   gap: 8px;
@@ -5926,27 +5963,6 @@ select option {
 
 .boot-video--unavailable {
   opacity: 0;
-}
-
-.boot-os-backdrop {
-  position: absolute;
-  inset: 0;
-  overflow: hidden;
-  background:
-    radial-gradient(ellipse at 30% 70%, rgba(40, 97, 175, 0.38), transparent 55%),
-    linear-gradient(160deg, #01020a, #08182e 65%, #040712);
-}
-
-.boot-os-backdrop span {
-  position: absolute;
-  bottom: -10%;
-  left: calc(5% + var(--tower-index) * 8%);
-  width: 6%;
-  height: var(--tower-height);
-  opacity: 0.35;
-  background: linear-gradient(90deg, #08152b 10%, #587695 52%, #112343 53%);
-  transform: skewY(-10deg);
-  box-shadow: 0 0 32px rgba(84, 143, 219, 0.12);
 }
 
 @media (prefers-reduced-motion: reduce) {

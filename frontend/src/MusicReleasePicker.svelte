@@ -3,6 +3,7 @@
     title: string; artist: string; genre: string; release_date: string | null;
     year_released: number | null; notes: string; images: string[];
     source_url: string; status_note: string;
+    edition?: string; suggested_tags?: string[];
   };
 </script>
 <script lang="ts">
@@ -12,12 +13,15 @@
   export let searchUrl: string;
   export let dataUrl: string;
   export let headers: Record<string, string>;
-  export let apply: (data: MusicReleaseData, image: string | null) => void;
-  let source = 'musicbrainz';
+  export let apply: (data: MusicReleaseData, image: string | null, tags: string[]) => void;
+  let source = 'discogs';
   let busy = false;
   let error = '';
-  let results: Array<{ release_id: string; title: string; artist: string; date: string; country: string; edition: string; source: string }> = [];
+  let results: Array<{ release_id: string; title: string; artist: string; date: string; country: string; edition: string; source: string; label?: string; catalog_number?: string }> = [];
   let selected: MusicReleaseData | null = null;
+  let selectedTags: string[] = [];
+  let page = 0;
+  let hasMore = false;
   let image: string | null = null;
   let failedImages: string[] = [];
   let requestId = 0;
@@ -34,6 +38,9 @@
     requestId += 1;
     results = [];
     selected = null;
+    selectedTags = [];
+    page = 0;
+    hasMore = false;
     image = null;
     failedImages = [];
     error = '';
@@ -49,17 +56,25 @@
     return data;
   }
 
-  async function search() {
+  async function search(append = false) {
     const id = ++requestId;
     busy = true;
     error = '';
-    selected = null;
-    failedImages = [];
-    results = [];
+    if (!append) {
+      selected = null;
+      selectedTags = [];
+      failedImages = [];
+      results = [];
+      page = 0;
+      hasMore = false;
+    }
     try {
-      const data = await request(searchUrl, { title, artist, source });
+      const nextPage = page + 1;
+      const data = await request(searchUrl, { title, artist, source, page: nextPage });
       if (id !== requestId) return;
-      results = data.results;
+      results = append ? [...results, ...data.results] : data.results;
+      page = nextPage;
+      hasMore = data.has_more === true;
       if (!results.length) error = 'No vinyl releases found. Refine the album title or artist, or upload your own cover photograph.';
     } catch (failure) {
       if (id === requestId) error = failure instanceof Error ? failure.message : 'Release search failed.';
@@ -73,6 +88,7 @@
     busy = true;
     error = '';
     selected = null;
+    selectedTags = [];
     failedImages = [];
     try {
       const data = await request(dataUrl, { release_id, source });
@@ -94,15 +110,15 @@
 
 <section class="release-picker" aria-label="Vinyl release lookup">
   <h3>Find your vinyl pressing</h3>
-  <p>Choose the actual edition before applying artwork. This updates the draft only.</p>
+  <p>Search by title and artist, compare editions, then review and apply the matching release. Nothing is saved until you save the form.</p>
   <label>
     Release source
-    <select bind:value={source} disabled={busy} on:change={() => { results = []; selected = null; error = ''; }}>
-      <option value="musicbrainz">MusicBrainz / Cover Art Archive</option>
+    <select bind:value={source} disabled={busy} on:change={() => { results = []; selected = null; selectedTags = []; page = 0; hasMore = false; error = ''; }}>
       <option value="discogs">Discogs (backend token required)</option>
+      <option value="musicbrainz">MusicBrainz / Cover Art Archive</option>
     </select>
   </label>
-  <button type="button" disabled={busy || !title.trim() || !artist.trim()} on:click={search}>
+  <button type="button" disabled={busy || !title.trim() || !artist.trim()} on:click={() => search()}>
     {busy ? 'Looking up release…' : 'Search vinyl releases'}
   </button>
   {#if error}<p role="alert" class="admin-error">{error}</p>{/if}
@@ -112,11 +128,14 @@
         <li><button type="button" disabled={busy} on:click={() => select(release.release_id)}>
           <strong>{release.title}</strong>
           <span>{[release.date, release.country, release.edition].filter(Boolean).join(' · ') || 'Edition unspecified'}</span>
+          {#if release.label || release.catalog_number}<span>{[release.label, release.catalog_number && `Cat#: ${release.catalog_number}`].filter(Boolean).join(' · ')}</span>{/if}
         </button></li>
       {/each}
     </ul>
+    {#if hasMore}<button type="button" disabled={busy} on:click={() => search(true)}>Load more releases</button>{/if}
   {/if}
   {#if selected}
+    {#if selected.edition}<p><strong>Edition:</strong> {selected.edition}</p>{/if}
     <p><a href={selected.source_url} target="_blank" rel="noreferrer">Verify this release</a></p>
     <div class="release-covers">
       {#each selected.images as url}
@@ -128,8 +147,18 @@
     {#if selected.status_note}<p role="status">{selected.status_note}</p>{/if}
     {#if failedImages.length}<p role="status">Some release artwork could not be loaded and will not be applied. Upload a photograph if needed.</p>{/if}
     {#if releaseConflict}
-      <p role="alert" class="admin-error">Remove the existing Release link from Overview and review its details before applying a different pressing.</p>
+      <p role="alert" class="admin-error">Remove the existing Release link from Overview and review its details and pricing before applying a different pressing.</p>
     {/if}
-    <button type="button" disabled={releaseConflict} on:click={() => { if (selected) apply(selected, image); }}>Apply release to draft</button>
+    {#if selected.suggested_tags?.length}
+      <fieldset class="release-tag-suggestions">
+        <legend>Suggested edition tags (select to add)</legend>
+        <p>Suggestions come from release formats and notes; review them against your copy.</p>
+        {#each selected.suggested_tags as tag}
+          <label><input type="checkbox" value={tag} bind:group={selectedTags} /> {tag}</label>
+        {/each}
+      </fieldset>
+    {/if}
+    <p>After changing a pressing, review the previous details and refresh its price after saving.</p>
+    <button type="button" disabled={releaseConflict} on:click={() => { if (selected) apply(selected, image, selectedTags); }}>Apply release to draft</button>
   {/if}
 </section>

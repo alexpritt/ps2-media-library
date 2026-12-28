@@ -22,7 +22,7 @@ collection without approval.
 - [x] Add guarded horizontal pointer drag/swipe pagination, arrow compatibility and history preservation.
 - [x] Preserve library and music wish-list pages during browser history navigation without reloading the same grid; animate in the correct direction and reset direction for new searches or filters.
 - [x] Refine shared card entry timing and horizontal vinyl pop-out, including keyboard focus.
-- [x] Respect reduced motion and provide usable procedural boot fallback/explicit skip.
+- [x] Respect reduced motion and provide usable boot fallback/explicit skip. The procedural backdrop was removed; fallback uses a dark background.
 - [x] Add coordinated screen-entry fades across boot, console and library states, respecting reduced-motion preferences.
 - [ ] Finish visual polish on physical desktop/mobile screens; browser viewport checks do not replace device validation.
 - [x] Exercise native touch-protocol cancellation, vertical gestures, and first/last-page boundaries in Chromium mobile emulation.

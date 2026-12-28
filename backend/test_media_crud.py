@@ -1,4 +1,5 @@
 import unittest
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest.mock import patch
@@ -26,6 +27,56 @@ def test_startup_preserves_collection_without_creating_sample_games(tmp_path):
             with Session(engine) as session:
                 items = session.exec(select(main.MediaItem)).all()
                 assert [(item.title, item.platform) for item in items] == [("Owned Game", "PlayStation 2")]
+    finally:
+        engine.dispose()
+
+
+def test_paged_collection_filters_and_bounds_concurrent_inserts(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'pages.db'}")
+    try:
+        with patch.object(main, "engine", engine), patch.object(
+            main, "start_pricing_refresh_scheduler"
+        ), TestClient(main.app) as client:
+            with Session(engine) as session:
+                session.add_all([
+                    main.MediaItem(title=f"Page {index}", category="Games", genre="Action",
+                                   cover_image="data:image/png;base64,eA==")
+                    for index in range(5)
+                ])
+                session.add(main.MediaItem(title="Other", category="Music", genre="Rock"))
+                session.commit()
+            headers = {"Prefer": "collection=paged, artwork=references"}
+            first_response = client.get("/api/media", headers=headers, params={
+                "category": "Games", "page_size": 2,
+            })
+            assert first_response.headers["vary"] == "Prefer"
+            first = first_response.json()
+            assert [item["title"] for item in first["items"]] == ["Page 0", "Page 1"]
+            assert first["nextAfter"] == first["items"][-1]["id"]
+            assert first["items"][0]["cover_image"].endswith("/artwork/cover_image")
+            with Session(engine) as session:
+                session.add(main.MediaItem(title="Later", category="Games", genre="Action"))
+                session.commit()
+            titles = [item["title"] for item in first["items"]]
+            cursor = first["nextAfter"]
+            while cursor is not None:
+                response = client.get("/api/media", headers=headers, params={
+                    "category": "Games", "page_size": 2, "after_id": cursor,
+                    "through_id": first["throughId"],
+                })
+                assert response.status_code == 200
+                page = response.json()
+                assert page["throughId"] == first["throughId"]
+                titles.extend(item["title"] for item in page["items"])
+                cursor = page["nextAfter"]
+            assert titles == [f"Page {index}" for index in range(5)]
+            assert client.get("/api/media", headers=headers, params={"after_id": 1}).status_code == 422
+            assert client.get("/api/media", headers=headers, params={"page_size": 501}).status_code == 422
+            empty = client.get("/api/media", headers=headers, params={"search": "not found"})
+            assert empty.headers["vary"] == "Prefer"
+            assert empty.json() == {
+                "items": [], "nextAfter": None, "throughId": None,
+            }
     finally:
         engine.dispose()
 
@@ -117,8 +168,56 @@ class MediaCrudTests(unittest.TestCase):
             response = self.client.get("/api/media", params={"search": title, "category": "Games"})
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.headers["content-type"], "application/json")
+            self.assertEqual(response.headers["vary"], "Prefer")
             self.assertEqual(response.json(), [created])
             self.assertEqual(self.client.get("/api/media", params={"search": title, "category": "Music"}).json(), [])
+        finally:
+            self.client.delete(f"/api/media/{created['id']}", headers=self.headers)
+
+    def test_collection_artwork_references_keep_embedded_images_out_of_metadata(self):
+        image_bytes = b"\x89PNG\r\n\x1a\n" + b"x" * 100000
+        image = "data:image/png;base64," + base64.b64encode(image_bytes).decode("ascii")
+        title = f"Lightweight {uuid4()}"
+        created = self._create_item(
+            title=title, cover_image=image, spine_image="https://example.com/spine.png",
+            disc_image="data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%2F%3E",
+        ).json()
+        item_id = created["id"]
+        try:
+            response = self.client.get(
+                "/api/media", params={"search": title},
+                headers={"Prefer": "artwork=references"},
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertLess(len(response.content), 2000)
+            item = response.json()[0]
+            self.assertEqual(item["cover_image"], f"/api/media/{item_id}/artwork/cover_image")
+            self.assertEqual(item["spine_image"], "https://example.com/spine.png")
+            self.assertEqual(item["disc_image"], f"/api/media/{item_id}/artwork/disc_image")
+            self.assertEqual(self.client.get(f"/api/media/{item_id}").json(), created)
+            artwork = self.client.get(item["cover_image"])
+            self.assertEqual(artwork.content, image_bytes)
+            self.assertEqual(artwork.headers["content-type"], "image/png")
+            self.assertEqual(artwork.headers["cache-control"], "no-store")
+            self.assertIn("sandbox", artwork.headers["content-security-policy"])
+            svg = self.client.get(item["disc_image"])
+            self.assertEqual(svg.content, b'<svg xmlns="http://www.w3.org/2000/svg"/>')
+            self.assertEqual(self.client.get(f"/api/media/{item_id}/artwork/spine_image").status_code, 404)
+            self.assertEqual(self.client.get(f"/api/media/{item_id}/artwork/not_a_field").status_code, 422)
+        finally:
+            self.client.delete(f"/api/media/{item_id}", headers=self.headers)
+
+    def test_artwork_decodes_browser_compatible_base64_data_urls(self):
+        created = self._create_item(
+            cover_image="data:image/png;base64,%2Bw%0A",
+            disc_image="data:image/png;base64,%%%",
+        ).json()
+        try:
+            base = f"/api/media/{created['id']}/artwork"
+            response = self.client.get(f"{base}/cover_image")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.content, b"\xfb")
+            self.assertEqual(self.client.get(f"{base}/disc_image").status_code, 422)
         finally:
             self.client.delete(f"/api/media/{created['id']}", headers=self.headers)
 

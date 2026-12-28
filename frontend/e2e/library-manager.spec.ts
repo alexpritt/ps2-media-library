@@ -225,14 +225,21 @@ for (const wishlist of [false, true]) {
     const sourceUrl = `https://musicbrainz.org/release/${releaseId}`;
     const image = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>';
     await page.route('**/api/deezer/search', route => route.fulfill({ json: { results: [] } }));
-    await page.route('**/api/music/releases/search', route => route.fulfill({ json: { results: [{
-      release_id: releaseId, title: 'Discovery', artist: 'Daft Punk', date: '2021', country: 'US',
-      edition: 'Limited blue vinyl', source: 'musicbrainz',
-    }] } }));
+    await page.route('**/api/music/releases/search', route => {
+      const { page: resultPage, source } = route.request().postDataJSON();
+      expect(source).toBe('musicbrainz');
+      return route.fulfill({ json: resultPage === 1
+        ? { results: [{ release_id: 'other', title: 'Discovery', edition: 'Other pressing' }], has_more: true }
+        : { results: [{
+          release_id: releaseId, title: 'Discovery', artist: 'Daft Punk', date: '2021', country: 'US',
+          edition: 'Limited blue vinyl', source: 'musicbrainz', label: 'Virgin', catalog_number: 'V123',
+        }], has_more: false } });
+    });
     await page.route('**/api/music/releases/data', route => route.fulfill({ json: {
-      title: 'Discovery', artist: 'Daft Punk', genre: 'Electronic', release_date: '2021-01-01',
+      title: 'Discovery', artist: 'Daft Punk', genre: 'Synth-pop, Electronic', release_date: '2021-01-01',
       year_released: 2021, notes: `Release: ${sourceUrl}\nLimited blue vinyl\nTrack listing:\n1. One More Time`,
-      images: [image], source_url: sourceUrl, status_note: '',
+      images: [image], source_url: sourceUrl, status_note: '', edition: 'Limited blue vinyl',
+      suggested_tags: ['Limited Edition', 'Blue'],
     } }));
     let savedId: number | undefined;
     let writes = 0;
@@ -256,16 +263,29 @@ for (const wishlist of [false, true]) {
       await page.getByRole('button', { name: 'Add Album' }).click();
       await page.locator('#admin-item-title').fill('Discovery [Limited Blue Vinyl]');
       await page.locator('#admin-artist').fill('Daft Punk');
+      await expect(page.getByLabel('Release source')).toHaveValue('discogs');
+      await page.getByLabel('Release source').selectOption('musicbrainz');
+      await page.locator('#admin-tags').fill('Signed');
+      await page.getByLabel('Custom music genre').fill('French House');
+      await page.getByRole('button', { name: 'Add genre', exact: true }).click();
       const previousNotes = 'My copy is signed.\n\nRelease: https://www.discogs.com/release/123';
       await page.locator('#admin-notes').fill(previousNotes);
       await page.getByRole('button', { name: 'Search vinyl releases' }).click();
+      await page.getByRole('button', { name: 'Load more releases' }).click();
+      await expect(page.locator('.release-results')).toContainText('V123');
       await page.locator('.release-results').getByRole('button', { name: /Limited blue vinyl/ }).click();
+      await expect(page.getByRole('checkbox', { name: 'Limited Edition' })).not.toBeChecked();
+      await page.getByRole('checkbox', { name: 'Limited Edition' }).check();
       await expect(page.getByRole('alert').filter({ hasText: 'Remove the existing Release link' })).toBeVisible();
       await expect(page.getByRole('button', { name: 'Apply release to draft' })).toBeDisabled();
       await expect(page.locator('#admin-notes')).toHaveValue(previousNotes);
       await page.locator('#admin-notes').fill('My copy is signed.');
       await page.getByRole('button', { name: 'Apply release to draft' }).click();
       await expect(page.locator('#admin-item-title')).toHaveValue('Discovery [Limited Blue Vinyl]');
+      await expect(page.locator('#admin-tags')).toHaveValue('Signed, Limited Edition');
+      await expect(page.getByLabel('Selected music genres')).toContainText('French House');
+      await expect(page.getByLabel('Selected music genres')).toContainText('Synth-pop');
+      await expect(page.getByLabel('Selected music genres')).toContainText('Electronic');
       await expect(page.locator('#admin-notes')).toHaveValue(`My copy is signed.\n\nRelease: ${sourceUrl}\nLimited blue vinyl\nTrack listing:\n1. One More Time`);
       await page.getByRole('button', { name: 'Apply release to draft' }).click();
       await expect(page.locator('#admin-notes')).toHaveValue(`My copy is signed.\n\nRelease: ${sourceUrl}\nLimited blue vinyl\nTrack listing:\n1. One More Time`);
@@ -278,6 +298,7 @@ for (const wishlist of [false, true]) {
         const saved = await response.json();
         savedId = saved.id;
         expect(saved).toMatchObject({ title: 'Discovery [Limited Blue Vinyl]', cover_image: image, year_released: 2021 });
+        expect(saved).toMatchObject({ genre: 'French House', genres: 'French House, Synth-pop, Electronic', tags: 'Signed, Limited Edition' });
         expect(saved.notes).toContain(sourceUrl);
       } else {
         await page.getByRole('button', { name: 'Create Wish List Item' }).click();
@@ -285,6 +306,8 @@ for (const wishlist of [false, true]) {
         await page.locator('.admin-panel .popup-close').click();
         await page.getByRole('button', { name: 'Open Discovery [Limited Blue Vinyl]' }).click();
         await expect(page.locator('.details-screen')).toContainText('My copy is signed.');
+        await expect(page.locator('.details-screen')).toContainText('Limited Edition');
+        await expect(page.locator('.details-screen')).toContainText('Synth-pop');
         expect(writes).toBe(0);
       }
     } finally {
@@ -542,6 +565,39 @@ for (const kind of ['games', 'music'] as const) {
     }
   });
 }
+
+test('embedded artwork renders and remains intact when saving a rating', async ({ page }) => {
+  const login = await page.request.post('/api/admin/login', { data: { password: 'test-admin-password' } });
+  const headers = { Authorization: `Bearer ${(await login.json()).token}` };
+  const image = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+  const created = await page.request.post('/api/media', { headers, data: {
+    title: 'Artwork Rating Album', category: 'Music', genre: 'Rock',
+    cover_image: image, price_data_json: '{}',
+  } });
+  expect(created.ok()).toBeTruthy();
+  const id = (await created.json()).id;
+  try {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Music', exact: true }).click();
+    const card = page.getByRole('button', { name: 'Open Artwork Rating Album' });
+    const artwork = card.locator('img');
+    await expect(artwork).toHaveAttribute('src', `/api/media/${id}/artwork/cover_image`);
+    await expect.poll(() => artwork.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBeGreaterThan(0);
+    await page.locator('.admin-launch').click();
+    await page.locator('#admin-password').fill('test-admin-password');
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await page.getByRole('button', { name: 'Close admin panel' }).click();
+    await card.click();
+    await page.getByRole('group', { name: 'Set star rating' }).getByRole('button', { name: '5 stars' }).click();
+    await page.locator('.details-screen').getByRole('button', { name: 'Save Changes' }).click();
+    await expect.poll(async () => (await (await page.request.get(`/api/media/${id}`)).json()).star_rating).toBe(5);
+    const saved = await (await page.request.get(`/api/media/${id}`)).json();
+    expect(saved.cover_image).toBe(image);
+  } finally {
+    await page.request.delete(`/api/media/${id}`, { headers });
+  }
+});
 
 for (const wishlist of [false, true]) {
   test(`music data fetch uses the right album ID in the ${wishlist ? 'wish list' : 'library'}`, async ({ page }) => {

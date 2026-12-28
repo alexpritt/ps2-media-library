@@ -4,6 +4,7 @@
   import type { TransitionConfig } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import type { MediaItem, EditableSystem } from './types';
+  import { fetchCollection, mediaWithArtworkUrls, omitUnchangedArtwork, type GameArtField } from './collection';
   import { createLocalWishlistStore, sameWishlistValue } from './localWishlist';
   import MusicReleasePicker, { type MusicReleaseData } from './MusicReleasePicker.svelte';
   import type { LocalWishlistConflict, LocalWishlistDocument, LocalWishlistEntry, SyncedWishlistConflict } from './localWishlist';
@@ -59,6 +60,7 @@
     cooperative: string;
     artist: string;
     musicGenre: string;
+    tags: string;
     cover_image: string | null;
     spine_image: string | null;
     disc_image: string | null;
@@ -76,7 +78,6 @@
     appearancePreset: string;
   };
 
-  type GameArtField = 'cover_image' | 'spine_image' | 'disc_image';
   type ArtPickerSource = 'launchbox' | 'music';
   type LaunchboxArtKind = 'cover' | 'disc' | 'spine';
   type DataSource = 'launchbox' | 'mobygames' | 'rawg' | 'igdb' | 'libretro' | 'wikidata' | 'cache' | 'unknown';
@@ -206,14 +207,12 @@
     'Strategy',
   ];
   const musicGenreDefaults = [
-    'Alternative',
-    'Electronic',
-    'Hip-Hop',
-    'Jazz',
-    'Pop',
-    'R&B',
-    'Rock',
-    'Soundtrack',
+    'Alternative', 'Alternative Rock', 'Ambient', 'Blues', 'Classical', 'Country',
+    'Dance', 'Disco', 'Drum & Bass', 'Electronic', 'Experimental', 'Folk',
+    'Funk', 'Grunge', 'Hard Rock', 'Hip-Hop', 'House', 'Indie', 'Indie Rock',
+    'Jazz', 'Metal', 'New Wave', 'Pop', 'Post-Punk', 'Progressive Rock', 'Punk',
+    'R&B', 'Reggae', 'Rock', 'Soul', 'Soundtrack', 'Synth-pop', 'Techno',
+    'Trip Hop', 'World',
   ];
   const publisherDefaults = [
     'Activision',
@@ -282,6 +281,7 @@
   );
   const DARK_MODE_KEY = 'ps2-dark-mode-enabled';
   const BOOT_VISITED_KEY = 'ps2-boot-visited';
+  const BOOT_SKIP_TIME = 6;
   const LOCAL_STAR_RATING_OVERRIDES_KEY = 'ps2-local-star-rating-overrides';
   const fetchToolEntries: Array<{ key: FetchToolKey; title: string; description: string }> = [
     { key: 'gameArt', title: 'Game Art', description: 'Fetch cover, spine, and disc art for games in libraries and wish lists.' },
@@ -345,14 +345,14 @@
   let bootMuted = true;  // true = muted until first user interaction
   let bootTextVisible = false;
   let bootError = false;
-  let returningIntroSkipped = localStorage.getItem(BOOT_VISITED_KEY) === 'true';
+  const returningVisitor = localStorage.getItem(BOOT_VISITED_KEY) === 'true';
   let bootHover: Category = 'Games';
   let bootSoundIndicator = '';
   let bootSoundIndicatorVisible = false;
   let bootSoundIndicatorTimeout: ReturnType<typeof setTimeout> | null = null;
-  let bootStartAt = 0;
+  let bootStartAt = returningVisitor ? BOOT_SKIP_TIME : 0;
   let bootStarted = false;
-  let bootResumeAtSix = false;
+  let bootResumeAtSix = returningVisitor;
   let bootRescueTimeout: ReturnType<typeof setTimeout> | null = null;
   let bootPlaybackRetryInterval: ReturnType<typeof setInterval> | null = null;
   let bootLastTouchAt = 0;
@@ -366,7 +366,6 @@
   let bootSourceIndex = 0;
   let bootVideoSource = BOOT_VIDEO_SOURCES[0] ?? BOOT_VIDEO_SRC;
   let bootRevealAt = 9;
-  const BOOT_SKIP_TIME = 6;
   const BOOT_RESCUE_TIMEOUT_MS = 5000;
   const BOOT_HARD_FAIL_OPEN_MS = 12000;
   const BOOT_LOOP_CEILING_TIME = 600;
@@ -420,6 +419,7 @@
   let adminPublisherChoice = '';
   let adminGameGenreChoice = '';
   let adminMusicGenreChoice = '';
+  let adminCustomMusicGenre = '';
   let detailsEditMode = false;
   let adminEditingId: number | null = null;
   let adminPassword = '';
@@ -1690,7 +1690,8 @@
       players: item.players ? String(item.players) : '',
       cooperative: isGames ? (item.cooperative ?? 'No') : 'No',
       artist: item.artist ?? '',
-      musicGenre: item.category === 'Music' ? item.genre : '',
+      musicGenre: item.category === 'Music' ? (item.genres || item.genre) : '',
+      tags: item.tags ?? '',
       cover_image: item.cover_image ?? null,
       spine_image: item.spine_image ?? null,
       disc_image: item.disc_image ?? null,
@@ -1699,7 +1700,8 @@
     };
     adminPublisherChoice = '';
     adminGameGenreChoice = '';
-    adminMusicGenreChoice = item.category === 'Music' ? item.genre : '';
+    adminMusicGenreChoice = '';
+    adminCustomMusicGenre = '';
     launchboxManualUrl = '';
   }
 
@@ -1753,9 +1755,10 @@
       ? existing.year_released
       : releaseDate ? Number(releaseDate.slice(0, 4)) : (adminForm.year_released ? Number(adminForm.year_released) : null);
     const gameGenres = isGames ? normalizeSelectionValues(adminForm.gameGenres) : [];
+    const musicGenres = isGames ? [] : splitDelimitedValues(adminForm.musicGenre);
     const publishers = isGames ? normalizeSelectionValues(adminForm.publishers) : [];
-    const preserveGenres = isGames && existing !== null
-      && JSON.stringify(gameGenres) === JSON.stringify(normalizeSelectionValues(splitDelimitedValues(existing.genres ?? existing.genre)));
+    const preserveGenres = existing !== null
+      && JSON.stringify(isGames ? gameGenres : musicGenres) === JSON.stringify(splitDelimitedValues(existing.genres || existing.genre));
     const preservePublishers = isGames && existing !== null
       && JSON.stringify(publishers) === JSON.stringify(normalizeSelectionValues(splitDelimitedValues(existing.publisher)));
     return {
@@ -1763,8 +1766,8 @@
         ? existing.title : (isGames ? normalizeGameTitle(adminForm.title) : adminForm.title).trim(),
       category: isGames ? 'Games' : 'Music',
       platform: isGames ? adminForm.platform.trim() || null : existing?.platform ?? null,
-      genre: isGames ? (preserveGenres ? existing.genre : gameGenres[0] ?? '') : adminForm.musicGenre.trim(),
-      genres: isGames ? (preserveGenres ? existing.genres : combineSelectionValues(gameGenres)) : existing?.genres ?? null,
+      genre: preserveGenres ? existing.genre : (isGames ? gameGenres[0] : musicGenres[0]) ?? '',
+      genres: preserveGenres ? existing.genres : combineSelectionValues(isGames ? gameGenres : musicGenres),
       year_released: releaseYear,
       release_date: preserveRelease ? existing.release_date : releaseDate || null,
       rating: isGames
@@ -1785,7 +1788,7 @@
       cover_image: adminForm.cover_image ?? null,
       spine_image: adminForm.spine_image ?? null,
       disc_image: adminForm.disc_image ?? null,
-      tags: existing?.tags ?? null,
+      tags: existing && adminForm.tags === (existing.tags ?? '') ? existing.tags : adminForm.tags.trim() || null,
       notes: existing && adminForm.notes === (existing.notes ?? '') ? existing.notes : adminForm.notes.trim() || null,
       star_rating: adminForm.starRating,
     };
@@ -2437,6 +2440,7 @@
       cooperative: 'No',
       artist: '',
       musicGenre: '',
+      tags: '',
       cover_image: null,
       spine_image: null,
       disc_image: null,
@@ -3004,7 +3008,7 @@
 
   function detailText(item: MediaItem) {
     if (item.category === 'Music') {
-      return `Genre: ${item.genre?.trim() || 'Unknown'}`;
+      return `Genre: ${(item.genres || item.genre)?.trim() || 'Unknown'}`;
     }
 
     const genres = (item.genres ?? item.genre ?? '').trim() || 'Unknown genre';
@@ -3361,11 +3365,16 @@
       if (cover && (force || isBlankTextValue(next.cover_image))) next.cover_image = cover;
     }
     if (mode === 'details' || mode === 'all') {
-      const genre = typeof fetched?.genre === 'string' ? fetched.genre : '';
+      const genre = typeof fetched?.genres === 'string' ? fetched.genres
+        : typeof fetched?.genre === 'string' ? fetched.genre : '';
       const releaseDate = typeof fetched?.release_date === 'string' ? fetched.release_date : '';
       const yearReleased = typeof fetched?.year_released === 'number' && Number.isFinite(fetched.year_released) ? fetched.year_released : null;
       const notes = typeof fetched?.notes === 'string' ? fetched.notes : '';
-      if (genre && (force || isBlankTextValue(next.genre))) next.genre = genre;
+      if (genre && (force || isBlankTextValue(next.genre))) {
+        const genres = splitDelimitedValues(genre);
+        next.genre = genres[0] ?? '';
+        next.genres = combineSelectionValues(genres);
+      }
       if (releaseDate && (force || isBlankTextValue(next.release_date))) next.release_date = releaseDate;
       if (yearReleased != null && (force || next.year_released == null)) next.year_released = yearReleased;
       if (notes && isBlankTextValue(next.notes)) next.notes = notes;
@@ -4014,7 +4023,7 @@
       }
     };
 
-    push(item.title, item.platform, item.genre, item.genres, item.publisher, item.artist, item.rating, item.cooperative, item.release_date, item.notes);
+    push(item.title, item.platform, item.genre, item.genres, item.publisher, item.artist, item.rating, item.cooperative, item.release_date, item.notes, item.tags);
     if (item.year_released != null) push(String(item.year_released));
 
     if (item.players != null) {
@@ -4063,10 +4072,11 @@
       }
 
       if (adminToken) {
-        const payload = {
+        const payload: Omit<MediaItem, GameArtField> & Partial<Pick<MediaItem, GameArtField>> = {
           ...detailItem,
           star_rating: nextRating,
         };
+        omitUnchangedArtwork(payload, detailItem, apiPath);
         const response = await fetch(apiPath(`/api/media/${detailItem.id}`), {
           method: 'PUT',
           headers: mediaHeaders(),
@@ -4128,15 +4138,20 @@
       }
 
       addTag(tags, seen, `Rating: ${normalizeGameRating(item.rating)}`, normalizeGameRating(item.rating), 'blue');
+      for (const tag of splitDelimitedValues(item.tags)) addTag(tags, seen, tag, tag, 'violet');
       return tags;
     }
 
     addTag(tags, seen, `Artist: ${item.artist?.trim() || 'Unknown'}`, item.artist?.trim() || 'Unknown', 'blue');
-    addTag(tags, seen, `Genre: ${item.genre?.trim() || 'Unknown'}`, item.genre?.trim() || 'Unknown', 'green');
+    const musicGenres = splitDelimitedValues(item.genres || item.genre);
+    for (const genre of musicGenres.length ? musicGenres : ['Unknown']) {
+      addTag(tags, seen, `Genre: ${genre}`, genre, 'green');
+    }
     addTag(tags, seen, `Release: ${releaseTagValue(item)}`, item.year_released ? String(item.year_released) : releaseTagValue(item), 'cyan');
 
     if (item.format?.trim()) addTag(tags, seen, `Format: ${item.format}`, item.format, 'violet');
     if (item.region?.trim()) addTag(tags, seen, `Region: ${item.region}`, item.region, 'amber');
+    for (const tag of splitDelimitedValues(item.tags)) addTag(tags, seen, tag, tag, 'violet');
 
     return tags;
   }
@@ -4162,7 +4177,7 @@
   function buildMusicGenreOptions(mediaItems: MediaItem[]) {
     const existing = mediaItems
       .filter((item) => item.category === 'Music')
-      .map((item) => item.genre)
+      .map((item) => item.genres || item.genre)
       .filter(Boolean)
       .flatMap((value) => splitDelimitedValues(value));
     return buildOptionValues(musicGenreDefaults, existing);
@@ -5240,9 +5255,6 @@
         cover_image: data?.coverImage ?? adminForm.cover_image,
         notes: adminForm.notes || data?.notes || '',
       };
-      if (nextGenre) {
-        adminMusicGenreChoice = nextGenre;
-      }
       adminMessage = data?.status_note || 'Music data loaded from Deezer.';
     } catch {
       musicFetchError = 'Could not fetch music data from Deezer.';
@@ -5299,10 +5311,11 @@
     await fetchMusicAlbumData(suggestion.album_id);
   }
 
-  function applyMusicReleaseData(data: MusicReleaseData, image: string | null) {
+  function applyMusicReleaseData(data: MusicReleaseData, image: string | null, tags: string[]) {
     adminForm = {
       ...adminForm,
-      musicGenre: data.genre || adminForm.musicGenre,
+      musicGenre: normalizeSelectionValues([...splitDelimitedValues(adminForm.musicGenre), ...splitDelimitedValues(data.genre)]).join(', '),
+      tags: normalizeSelectionValues([...splitDelimitedValues(adminForm.tags), ...tags]).join(', '),
       release_date: normalizeDateForInput(data.release_date) || adminForm.release_date,
       year_released: data.year_released ? String(data.year_released) : adminForm.year_released,
       cover_image: image || adminForm.cover_image,
@@ -5483,11 +5496,9 @@
     const requestId = ++allMediaLoadRequestId;
     allMediaLoadState = 'loading';
     try {
-      const response = await fetch(apiPath('/api/media'));
-      if (!response.ok) throw new Error(`Collection request failed (${response.status}).`);
-      const data = await response.json();
-      if (requestId !== allMediaLoadRequestId) return;
-      allMedia = applyLocalStarRatingOverrides(data);
+      const data = await fetchCollection(new URLSearchParams(), () => requestId === allMediaLoadRequestId, apiPath);
+      if (!data || requestId !== allMediaLoadRequestId) return;
+      allMedia = applyLocalStarRatingOverrides(mediaWithArtworkUrls(data, apiPath));
       allMediaLoadState = 'ready';
     } catch (error) {
       if (requestId !== allMediaLoadRequestId) return;
@@ -5536,12 +5547,10 @@
     }
 
     try {
-      const response = await fetch(apiPath(`/api/media?${params.toString()}`));
-      if (!response.ok) throw new Error(`Library request failed (${response.status}).`);
-      const data = await response.json();
-      if (requestId !== mediaLoadRequestId) return;
+      const data = await fetchCollection(params, () => requestId === mediaLoadRequestId, apiPath);
+      if (!data || requestId !== mediaLoadRequestId) return;
 
-      media = applyLocalStarRatingOverrides(data);
+      media = applyLocalStarRatingOverrides(mediaWithArtworkUrls(data, apiPath));
       libraryLoading = false;
       if (resetPage) {
         resetLibraryPage();
@@ -5694,7 +5703,7 @@
       if (stage !== 'boot' || video !== bootVideoRef) return;
 
       const startAt = Math.max(0, bootResumeAtSix ? BOOT_SKIP_TIME : bootStartAt);
-      video.currentTime = Math.max(video.currentTime, startAt);
+      video.currentTime = startAt;
       const shouldFadeAudioIn = bootAudioFadeInMs > 0;
       video.volume = shouldFadeAudioIn ? 0 : 1;
 
@@ -5711,8 +5720,6 @@
       }
 
       bootAudioFadeInMs = 0;
-
-      bootResumeAtSix = false;
     } catch {
       bootError = true;
       bootTextVisible = true;
@@ -5744,7 +5751,7 @@
   }
 
   async function queueBootStart() {
-    if (reducedMotion || returningIntroSkipped) {
+    if (reducedMotion) {
       revealBootOptions();
       return;
     }
@@ -5764,21 +5771,6 @@
       if (tryBootVideoFailover()) return;
       revealBootOptions({ markError: true, resetStarted: true });
     }
-  }
-
-  async function replayBootIntro() {
-    if (reducedMotion) return;
-    returningIntroSkipped = false;
-    bootTextVisible = false;
-    bootError = false;
-    bootStarted = false;
-    bootResumeAtSix = false;
-    bootStartAt = 0;
-    bootSourceIndex = 0;
-    bootVideoSource = BOOT_VIDEO_SOURCES[0] ?? BOOT_VIDEO_SRC;
-    await tick();
-    bootVideoRef?.load();
-    void queueBootStart();
   }
 
   function isBootSpaceKey(event: KeyboardEvent) {
@@ -5927,6 +5919,7 @@
     adminPublisherChoice = '';
     adminGameGenreChoice = '';
     adminMusicGenreChoice = '';
+    adminCustomMusicGenre = '';
     launchboxManualUrl = '';
     adminForm = emptyAdminForm(category);
     wishlistEditingId = null;
@@ -6569,7 +6562,8 @@
       players: item.players ? String(item.players) : '',
       cooperative: isGames ? (item.cooperative ?? 'No') : 'No',
       artist: item.artist ?? '',
-      musicGenre: item.category === 'Music' ? item.genre : '',
+      musicGenre: item.category === 'Music' ? (item.genres || item.genre) : '',
+      tags: item.tags ?? '',
       cover_image: item.cover_image ?? null,
       spine_image: item.spine_image ?? null,
       disc_image: item.disc_image ?? null,
@@ -6578,7 +6572,8 @@
     };
     adminPublisherChoice = '';
     adminGameGenreChoice = '';
-    adminMusicGenreChoice = item.category === 'Music' ? item.genre : '';
+    adminMusicGenreChoice = '';
+    adminCustomMusicGenre = '';
     launchboxManualUrl = '';
     wishlistEditingId = null;
   }
@@ -6713,11 +6708,12 @@
     adminBusy = true;
     const existingItem = adminForm.id !== null && adminContextItem?.id === adminForm.id && !isWishlistMediaItem(adminContextItem)
       ? adminContextItem : null;
-    const payload = {
+    const payload: Omit<MediaItem, 'id' | GameArtField> & Partial<Pick<MediaItem, GameArtField>> = {
       ...createMediaFormPayload(isGames ? 'games' : 'music', existingItem),
       title: existingItem && adminForm.title === existingItem.title
         ? existingItem.title : normalizedTitle || adminForm.title.trim(),
     };
+    if (existingItem) omitUnchangedArtwork(payload, existingItem, apiPath);
 
     try {
       const response = await fetch(apiPath(adminForm.id ? `/api/media/${adminForm.id}` : '/api/media'), {
@@ -7170,6 +7166,7 @@
         {/each}
       </select>
     </div>
+    <p class="admin-step">2. Find game details, or fill them in manually</p>
     <button
       type="button"
       class="launchbox-fetch-button"
@@ -7307,6 +7304,7 @@
       <label for="admin-artist">Artist</label>
       <input id="admin-artist" type="text" bind:value={adminForm.artist} on:input={handleAdminTitleInput} placeholder="Artist" />
     </div>
+    <p class="admin-step">2. Find the exact pressing, or enter details manually</p>
     <MusicReleasePicker
       title={adminForm.title} artist={adminForm.artist} notes={adminForm.notes}
       searchUrl={apiPath('/api/music/releases/search')} dataUrl={apiPath('/api/music/releases/data')}
@@ -7321,17 +7319,37 @@
     >
       {musicFetchBusy ? 'Fetching Music Data...' : 'Fetch Music Data'}
     </button>
+    <p class="admin-field-hint">Optional: fetch general digital album details from Deezer. This is not a pressing lookup.</p>
     {#if musicFetchError}
       <p class="admin-error launchbox-fetch-error">{musicFetchError}</p>
     {/if}
-    <div class="form-field">
-      <label for="admin-music-genre">Genre</label>
-      <select id="admin-music-genre" bind:value={adminMusicGenreChoice} required on:change={() => { adminForm = { ...adminForm, musicGenre: adminMusicGenreChoice }; }}>
-        <option value="">Select genre</option>
+    <div class="admin-field-group">
+      <label for="admin-music-genre">Genres</label>
+      <select id="admin-music-genre" bind:value={adminMusicGenreChoice} on:change={() => {
+        adminForm = { ...adminForm, musicGenre: normalizeSelectionValues([...splitDelimitedValues(adminForm.musicGenre), adminMusicGenreChoice]).join(', ') };
+        adminMusicGenreChoice = '';
+      }}>
+        <option value="">Add a genre</option>
         {#each adminMusicGenreOptions as genreName}
-          <option value={genreName}>{genreName}</option>
+          <option value={genreName} disabled={splitDelimitedValues(adminForm.musicGenre).includes(genreName)}>{genreName}</option>
         {/each}
       </select>
+      <div class="admin-chip-row">
+        <input aria-label="Custom music genre" bind:value={adminCustomMusicGenre} placeholder="Or enter a custom genre" />
+        <button type="button" on:click={() => {
+          adminForm = { ...adminForm, musicGenre: normalizeSelectionValues([...splitDelimitedValues(adminForm.musicGenre), ...splitDelimitedValues(adminCustomMusicGenre)]).join(', ') };
+          adminCustomMusicGenre = '';
+        }}>Add genre</button>
+      </div>
+      {#if splitDelimitedValues(adminForm.musicGenre).length}
+        <div class="admin-chip-list" aria-label="Selected music genres">
+          {#each splitDelimitedValues(adminForm.musicGenre) as genreName}
+            <button type="button" class="admin-chip" aria-label={`Remove genre ${genreName}`} on:click={() => {
+              adminForm = { ...adminForm, musicGenre: splitDelimitedValues(adminForm.musicGenre).filter(genre => genre !== genreName).join(', ') };
+            }}>{genreName} <span aria-hidden="true">×</span></button>
+          {/each}
+        </div>
+      {/if}
     </div>
     <div class="form-field">
       <label for="admin-music-release-date">Release Date</label>
@@ -7358,6 +7376,10 @@
       </p>
     </div>
   {/if}
+  <div class="form-field">
+    <label for="admin-tags">Tags (comma-separated)</label>
+    <input id="admin-tags" type="text" bind:value={adminForm.tags} placeholder="Edition, color, or other details" />
+  </div>
   <div class="form-field">
     <label for="admin-notes">Overview</label>
     <textarea id="admin-notes" bind:value={adminForm.notes} rows="3" placeholder="Overview"></textarea>
@@ -7390,10 +7412,10 @@
     <video
       bind:this={bootVideoRef}
       class="boot-video"
-      class:boot-video--unavailable={bootError || reducedMotion || returningIntroSkipped}
-      src={returningIntroSkipped ? undefined : bootVideoSource}
-      autoplay={!reducedMotion && !returningIntroSkipped}
-      preload={returningIntroSkipped ? 'none' : BOOT_VIDEO_PRELOAD}
+      class:boot-video--unavailable={bootError || reducedMotion}
+      src={bootVideoSource}
+      autoplay={!reducedMotion}
+      preload={BOOT_VIDEO_PRELOAD}
       muted={bootMuted}
       playsinline
       on:loadedmetadata={() => {
@@ -7462,13 +7484,6 @@
       <track kind="captions" srclang="en" label="English" src="/ps2-intro.en.vtt" />
     </video>
 
-    {#if bootError || reducedMotion || returningIntroSkipped}
-      <div class="boot-os-backdrop" aria-hidden="true">
-        {#each [44, 72, 36, 90, 58, 80] as height, index}
-          <span style="--tower-height: {height}%; --tower-index: {index};"></span>
-        {/each}
-      </div>
-    {/if}
     <div class="boot-vignette"></div>
     {#if transitionOverlay}
       <div class="transition-overlay" class:to-black={transitionToBlack} style="opacity: {transitionOpacity};" aria-hidden="true"></div>
@@ -7497,9 +7512,6 @@
         <button type="button" class="boot-option" on:mouseenter={() => (bootHover = 'Music')} on:click={() => handleBootPick('Music')}>
           <span class="boot-option-main">Music</span>
         </button>
-        {#if returningIntroSkipped && !reducedMotion}
-          <button type="button" class="boot-skip-button" on:click|stopPropagation={replayBootIntro}>Replay intro</button>
-        {/if}
       </div>
     {/if}
 
@@ -9224,9 +9236,11 @@
               {:else if libraryAdminTab === 'wishlists' && wishlistAdminSection !== 'console' && wishlistEditingId !== null}
                 <form class="admin-form" on:submit|preventDefault={() => saveWishlistItem()} novalidate>
                   <h3>{adminForm.title || 'Edit Wish List Item'}</h3>
-                  {@render adminLoadedArtFields()}
+                  <p class="admin-step">1. Identify the {adminForm.category === 'Games' ? 'game' : 'album'}</p>
                   {@render adminTitleField()}
                   {@render adminMetadataFields()}
+                  <p class="admin-step">3. Review artwork and save</p>
+                  {@render adminLoadedArtFields()}
                   <div class="form-actions">
                     <button type="submit" disabled={adminBusy}>{wishlistCreating ? 'Create Wish List Item' : 'Save Changes'}</button>
                     {#if wishlistCreating}
@@ -9244,9 +9258,11 @@
               {:else if adminEditingId !== null}
                 <form class="admin-form" on:submit|preventDefault={() => saveAdminItem()} novalidate>
                   <h3>{adminContextItem?.title ?? 'Edit Item'}</h3>
-                  {@render adminLoadedArtFields()}
+                  <p class="admin-step">1. Identify the {adminForm.category === 'Games' ? 'game' : 'album'}</p>
                   {@render adminTitleField()}
                   {@render adminMetadataFields()}
+                  <p class="admin-step">3. Review artwork and save</p>
+                  {@render adminLoadedArtFields()}
                   <div class="form-actions">
                     <button type="submit" disabled={adminBusy}>{adminEditingId === -1 ? 'Create Item' : 'Save Changes'}</button>
                     {#if adminEditingId === -1}

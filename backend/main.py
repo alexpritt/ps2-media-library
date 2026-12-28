@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Dict, Iterator, List, Literal, Optional, Tuple
+from typing import Dict, Iterator, List, Literal, Optional, Tuple, Union
 from difflib import SequenceMatcher
 import base64
 import io
@@ -14,16 +14,16 @@ from collections import OrderedDict
 from defusedxml import ElementTree as ET
 import zipfile
 from datetime import datetime, timedelta, timezone
-from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, unquote, unquote_to_bytes, urljoin, urlparse
 from xml.etree.ElementTree import Element
 
 import requests
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from bs4 import BeautifulSoup
-from sqlalchemy import text
+from sqlalchemy import case, func, text
 from sqlmodel import Field, Session, SQLModel, create_engine, select
 import admin_auth
 from music_releases import fetch_release, search_releases
@@ -802,6 +802,12 @@ class MediaItem(SQLModel, table=True):
     price_last_fetched_at: Optional[str] = None
 
 
+class MediaPage(SQLModel):
+    items: List[MediaItem]
+    nextAfter: Optional[int]
+    throughId: Optional[int]
+
+
 class WishlistPriceFetchRequest(SQLModel):
     title: str
     category: str
@@ -945,6 +951,7 @@ class MusicReleaseSearchRequest(SQLModel):
     title: str = Field(min_length=1)
     artist: str = Field(min_length=1)
     source: Literal["musicbrainz", "discogs"] = "musicbrainz"
+    page: int = Field(default=1, ge=1, le=100)
 
 
 class MusicReleaseRequest(SQLModel):
@@ -1992,8 +1999,14 @@ def process_fetch_tool_music_item(item: MediaItem, mode: str, force: bool, album
                 changed = True
 
     if mode in {"details", "all"}:
-        item.genre, did_change = set_optional_text(item.genre, fetched.get("genre"), force)
+        genre_value = fetched.get("genre")
+        incoming_genres = [value.strip() for value in genre_value.split(",") if value.strip()] if isinstance(genre_value, str) else []
+        can_update_genres = force or is_blank_text(item.genre)
+        item.genre, did_change = set_optional_text(item.genre, incoming_genres[0] if incoming_genres else None, force)
         changed = changed or did_change
+        if incoming_genres and can_update_genres:
+            item.genres, did_change = set_optional_text(item.genres, ", ".join(incoming_genres), True)
+            changed = changed or did_change
 
         item.notes, did_change = set_optional_text(item.notes, fetched.get("notes"), False)
         changed = changed or did_change
@@ -4099,7 +4112,7 @@ def retry_price_job(item_id: int, authorization: Optional[str] = Header(default=
         return job
 
 
-@app.get("/api/media", response_model=List[MediaItem])
+@app.get("/api/media", response_model=Union[List[MediaItem], MediaPage])
 def read_media(
     category: Optional[str] = None,
     platform: Optional[str] = None,
@@ -4108,9 +4121,37 @@ def read_media(
     year_max: Optional[int] = None,
     players: Optional[int] = None,
     search: Optional[str] = None,
-) -> StreamingResponse:
+    prefer: Optional[str] = Header(default=None),
+    after_id: Optional[int] = Query(default=None, ge=0),
+    through_id: Optional[int] = Query(default=None, ge=1),
+    page_size: int = Query(default=100, ge=1, le=500),
+) -> Response:
     with Session(engine) as session:
-        query = select(MediaItem)
+        artwork_fields = ("cover_image", "spine_image", "disc_image")
+        preferences = {entry.strip() for entry in (prefer or "").split(",")}
+        references = "artwork=references" in preferences
+        paged = "collection=paged" in preferences
+        if not paged and (after_id is not None or through_id is not None):
+            raise HTTPException(status_code=422, detail="A paged collection request is required")
+        if paged and ((after_id is None) != (through_id is None) or (
+            after_id is not None and through_id is not None and after_id > through_id
+        )):
+            raise HTTPException(status_code=422, detail="Invalid collection cursor")
+        if references:
+            columns = []
+            for name in MediaItem.__fields__:
+                column = getattr(MediaItem, name)
+                if name in artwork_fields:
+                    embedded = func.substr(column, 1, 11) == "data:image/"
+                    columns.extend([
+                        case((embedded, None), else_=column).label(name),
+                        case((embedded, True), else_=False).label(f"_{name}_embedded"),
+                    ])
+                else:
+                    columns.append(column)
+            query = select(*columns)
+        else:
+            query = select(MediaItem)
         if category:
             query = query.where(MediaItem.category == category)
         if platform:
@@ -4135,6 +4176,31 @@ def read_media(
                 | (MediaItem.tags.ilike(like_term))
                 | (MediaItem.notes.ilike(like_term))
             )
+        def serialize_item(item) -> dict:
+            if not references:
+                return item.dict()
+            data = dict(item._mapping)
+            for field in artwork_fields:
+                if data.pop(f"_{field}_embedded"):
+                    data[field] = f"/api/media/{data['id']}/artwork/{field}"
+            return data
+
+        if paged:
+            bound = through_id
+            if bound is None:
+                bound = session.execute(query.with_only_columns(func.max(MediaItem.id))).scalar_one()
+            if bound is None:
+                return JSONResponse({"items": [], "nextAfter": None, "throughId": None}, headers={"Vary": "Prefer"})
+            query = query.where(MediaItem.id <= bound)
+            if after_id is not None:
+                query = query.where(MediaItem.id > after_id)
+            rows = session.exec(query.order_by(MediaItem.id).limit(page_size + 1)).all()
+            items = [serialize_item(item) for item in rows[:page_size]]
+            next_after = items[-1]["id"] if len(rows) > page_size else None
+            return JSONResponse(
+                {"items": items, "nextAfter": next_after, "throughId": bound}, headers={"Vary": "Prefer"}
+            )
+
         def stream_items() -> Iterator[bytes]:
             with Session(engine) as stream_session:
                 items = stream_session.exec(query.execution_options(yield_per=1))
@@ -4143,11 +4209,42 @@ def read_media(
                 for item in items:
                     if not first:
                         yield b","
-                    yield item.json().encode("utf-8")
+                    yield json.dumps(serialize_item(item)).encode("utf-8")
                     first = False
                 yield b"]"
 
-        return StreamingResponse(stream_items(), media_type="application/json")
+        return StreamingResponse(stream_items(), media_type="application/json", headers={"Vary": "Prefer"})
+
+
+@app.get("/api/media/{item_id}/artwork/{field}")
+def read_media_artwork(item_id: int, field: Literal["cover_image", "spine_image", "disc_image"]) -> Response:
+    column = getattr(MediaItem, field)
+    with Session(engine) as session:
+        artwork = session.exec(select(column).where(MediaItem.id == item_id)).first()
+    if not artwork or not artwork.startswith("data:image/"):
+        raise HTTPException(status_code=404, detail="Embedded artwork not found")
+    header, separator, encoded = artwork.partition(",")
+    parts = header[5:].split(";")
+    media_type = parts[0].lower()
+    if not separator or not re.fullmatch(r"image/[a-z0-9.+-]+", media_type):
+        raise HTTPException(status_code=422, detail="Invalid embedded artwork")
+    try:
+        content = unquote_to_bytes(encoded)
+        if "base64" in [part.lower() for part in parts[1:]]:
+            content = re.sub(rb"[\t\n\f\r ]", b"", content)
+            if len(content) % 4 == 0:
+                content = content.removesuffix(b"==").removesuffix(b"=")
+            if len(content) % 4 == 1 or not re.fullmatch(rb"[A-Za-z0-9+/]*", content):
+                raise ValueError("Invalid base64 artwork")
+            content = base64.b64decode(content + b"=" * (-len(content) % 4), validate=True)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid embedded artwork") from exc
+    return Response(content, media_type=media_type, headers={
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+        "X-Content-Type-Options": "nosniff",
+    })
+
 
 @app.get("/api/media/{item_id}", response_model=MediaItem)
 def read_media_item(item_id: int) -> MediaItem:
@@ -4696,7 +4793,7 @@ def preview_music_fetch(payload: MusicFetchPreviewRequest, authorization: Option
     except (requests.RequestException, ValueError) as exc:
         raise HTTPException(status_code=502, detail=f"Could not fetch music data: {exc}") from exc
     return {
-        **result, "coverImage": item.cover_image, "genre": item.genre,
+        **result, "coverImage": item.cover_image, "genre": item.genre, "genres": item.genres,
         "release_date": item.release_date, "year_released": item.year_released, "notes": item.notes,
     }
 
@@ -4804,7 +4901,8 @@ def search_music_releases(payload: MusicReleaseSearchRequest, authorization: Opt
     if not payload.title.strip() or not payload.artist.strip():
         raise HTTPException(status_code=400, detail="Enter an album title and artist before searching releases.")
     try:
-        return {"results": search_releases(metadata_lookup_title(payload.title), payload.artist.strip(), payload.source, pricing_get)}
+        results = search_releases(metadata_lookup_title(payload.title), payload.artist.strip(), payload.source, pricing_get, payload.page)
+        return {"results": results, "has_more": len(results) == 50 and payload.page < 100}
     except requests.RequestException as exc:
         raise HTTPException(status_code=502, detail=f"Release search provider is unavailable: {exc}") from exc
 

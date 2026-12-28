@@ -1,5 +1,153 @@
 import { test, expect } from '@playwright/test';
 
+const pagedAlbums = Array.from({ length: 101 }, (_, index) => ({
+  id: index + 1,
+  title: `Paged Album ${index + 1}`,
+  category: 'Music',
+  genre: 'Rock',
+  platform: null,
+  genres: null,
+  year_released: null,
+  release_date: null,
+  rating: null,
+  players: null,
+  cooperative: null,
+  artist: 'Sample Artist',
+  publisher: null,
+  format: null,
+  region: null,
+  cover_image: null,
+  spine_image: null,
+  disc_image: null,
+  tags: null,
+  notes: null,
+  star_rating: null,
+}));
+
+test('all metadata pages are available to library search', async ({ page }) => {
+  const requests: string[] = [];
+  await page.route('**/api/media**', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.pathname !== '/api/media') return route.continue();
+    expect(request.headers().prefer).toBe('collection=paged, artwork=references');
+    const after = url.searchParams.get('after_id');
+    if (url.searchParams.get('category') === 'Music') requests.push(after ?? 'first');
+    if (after) expect(url.searchParams.get('through_id')).toBe('101');
+    await route.fulfill({
+      json: after
+        ? { items: pagedAlbums.slice(100), nextAfter: null, throughId: 101 }
+        : { items: pagedAlbums.slice(0, 100), nextAfter: 100, throughId: 101 },
+    });
+  });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Music', exact: true }).click();
+  await expect(page.locator('.library-screen .library-header-subcopy')).toContainText('101 ');
+  expect(requests).toEqual(['first', '100']);
+  await page.getByRole('button', { name: 'Toggle search' }).click();
+  await page.getByRole('searchbox', { name: 'Search library' }).fill('Paged Album 101');
+  await expect(page.getByRole('button', { name: 'Open Paged Album 101' })).toBeVisible();
+});
+
+test('a malformed later page fails the whole library and retry reloads it', async ({ page }) => {
+  let failNextPage = true;
+  await page.route('**/api/media**', async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname !== '/api/media') return route.continue();
+    const after = url.searchParams.get('after_id');
+    const invalid = after && url.searchParams.get('category') === 'Music' && failNextPage;
+    if (invalid) failNextPage = false;
+    await route.fulfill({
+      json: after
+        ? { items: pagedAlbums.slice(100), nextAfter: null, throughId: invalid ? 102 : 101 }
+        : { items: pagedAlbums.slice(0, 100), nextAfter: 100, throughId: 101 },
+    });
+  });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Music', exact: true }).click();
+  await expect(page.getByRole('alert')).toHaveText('Could not load your library. Check your connection and try again.');
+  await expect(page.getByRole('button', { name: 'Open Paged Album 1', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(page.locator('.library-screen .library-header-subcopy')).toContainText('101 ');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('a stale later page cannot replace the wish list', async ({ page }) => {
+  let releasePage = () => {};
+  const gate = new Promise<void>(resolve => { releasePage = resolve; });
+  let pageStarted = false;
+  await page.route('**/api/media**', async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname !== '/api/media') return route.continue();
+    const after = url.searchParams.get('after_id');
+    if (after && url.searchParams.get('category') === 'Music') {
+      pageStarted = true;
+      await gate;
+    }
+    await route.fulfill({
+      json: after
+        ? { items: pagedAlbums.slice(100), nextAfter: null, throughId: 101 }
+        : { items: pagedAlbums.slice(0, 100), nextAfter: 100, throughId: 101 },
+    });
+  });
+  try {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Music', exact: true }).click();
+    await expect.poll(() => pageStarted).toBe(true);
+    await page.getByRole('button', { name: 'Show Music Wish List' }).click();
+    await expect(page.getByText('No albums on this wish list yet.')).toBeVisible();
+    const response = page.waitForResponse(response =>
+      new URL(response.url()).searchParams.get('after_id') === '100'
+      && new URL(response.url()).searchParams.get('category') === 'Music');
+    releasePage();
+    await response;
+    await expect(page.locator('.library-screen .library-header-subcopy')).toContainText('WISH LIST');
+    await expect(page.getByRole('button', { name: 'Open Paged Album 1', exact: true })).toHaveCount(0);
+  } finally {
+    releasePage();
+  }
+});
+
+test('real collection pages include every matching album', async ({ page }) => {
+  test.setTimeout(60_000);
+  const login = await page.request.post('/api/admin/login', { data: { password: 'test-admin-password' } });
+  const headers = { Authorization: `Bearer ${(await login.json()).token}` };
+  const ids: number[] = [];
+  const pageCursors: string[] = [];
+  try {
+    for (let index = 1; index <= 101; index++) {
+      const response = await page.request.post('/api/media', { headers, data: {
+        title: `Real Paged Album ${index}`, category: 'Music', genre: 'Rock', price_data_json: '{}',
+      } });
+      expect(response.ok()).toBeTruthy();
+      ids.push((await response.json()).id);
+    }
+    page.on('response', response => {
+      const url = new URL(response.url());
+      if (url.pathname === '/api/media' && url.searchParams.get('category') === 'Music') {
+        pageCursors.push(url.searchParams.get('after_id') ?? 'first');
+      }
+    });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Music', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Toggle search' })).toBeVisible();
+    await expect.poll(() => pageCursors.length).toBeGreaterThan(1);
+    await page.getByRole('button', { name: 'Toggle search' }).click();
+    await page.getByRole('searchbox', { name: 'Search library' }).fill('Real Paged Album 101');
+    await expect(page.getByRole('button', { name: 'Open Real Paged Album 101' })).toBeVisible();
+    expect(pageCursors[0]).toBe('first');
+  } finally {
+    for (const id of ids) {
+      const response = await page.request.delete(`/api/media/${id}`, { headers });
+      expect(response.ok()).toBeTruthy();
+    }
+  }
+});
+
 for (const { category, failure, width } of [
   { category: 'Games', failure: 'http', width: 390 },
   { category: 'Music', failure: 'network', width: 1024 },
