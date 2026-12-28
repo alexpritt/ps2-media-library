@@ -4,9 +4,9 @@
   import type { TransitionConfig } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import type { MediaItem, EditableSystem } from './types';
-  import { createLocalWishlistStore } from './localWishlist';
+  import { createLocalWishlistStore, sameWishlistValue } from './localWishlist';
   import MusicReleasePicker, { type MusicReleaseData } from './MusicReleasePicker.svelte';
-  import type { LocalWishlistConflict, LocalWishlistDocument, LocalWishlistEntry } from './localWishlist';
+  import type { LocalWishlistConflict, LocalWishlistDocument, LocalWishlistEntry, SyncedWishlistConflict } from './localWishlist';
 
   type Stage = 'boot' | 'console' | 'library' | 'details';
   type Category = 'Games' | 'Music';
@@ -321,14 +321,23 @@
   let musicWishlist: WishlistMediaItem[] = [];
   let unreadableWishlistStorage: Partial<Record<WishlistKind, string>> = {};
   let localWishlistStorageErrors: Partial<Record<'console' | 'music', string>> = {};
+  let localWishlistSyncErrors: Partial<Record<'console' | 'music', string>> = {};
+  const localWishlistSyncing: Record<'console' | 'music', boolean> = { console: false, music: false };
+  const localWishlistSyncRequested: Record<'console' | 'music', boolean> = { console: false, music: false };
   let localWishlistReady: Record<'console' | 'music', boolean> = { console: false, music: false };
   let localWishlistRevisions: Record<'console' | 'music', number> = { console: -1, music: -1 };
   let consoleWishlistConflicts: LocalWishlistConflict<WishlistSystemItem>[] = [];
   let musicWishlistConflicts: LocalWishlistConflict<WishlistMediaItem>[] = [];
+  let consoleServerConflicts: SyncedWishlistConflict<WishlistSystemItem>[] = [];
+  let musicServerConflicts: SyncedWishlistConflict<WishlistMediaItem>[] = [];
   let wishlistConsoleEditBase: WishlistSystemItem | null = null;
   $: localWishlistConflicts = [
     ...consoleWishlistConflicts.map((conflict) => ({ kind: 'console' as const, conflict })),
     ...musicWishlistConflicts.map((conflict) => ({ kind: 'music' as const, conflict })),
+  ];
+  $: serverWishlistConflicts = [
+    ...consoleServerConflicts.map((conflict) => ({ kind: 'console' as const, conflict })),
+    ...musicServerConflicts.map((conflict) => ({ kind: 'music' as const, conflict })),
   ];
   let darkModeEnabled = false;
 
@@ -1036,6 +1045,7 @@
     localWishlistRevisions = { ...localWishlistRevisions, console: document.revision };
     consoleWishlist = document.items;
     consoleWishlistConflicts = document.conflicts;
+    consoleServerConflicts = document.serverConflicts;
   }
 
   function applyMusicWishlistDocument(document: LocalWishlistDocument<WishlistMediaItem>) {
@@ -1043,6 +1053,7 @@
     localWishlistRevisions = { ...localWishlistRevisions, music: document.revision };
     musicWishlist = document.items;
     musicWishlistConflicts = document.conflicts;
+    musicServerConflicts = document.serverConflicts;
     if (libraryView === 'wishlist' && category === 'Music') media = [...musicWishlist];
   }
 
@@ -1078,6 +1089,7 @@
       } else {
         await runLocalWishlistOperation(kind, musicWishlistStore.refresh, applyMusicWishlistDocument, true);
       }
+      requestLocalWishlistSync(kind);
     } catch {
       // The operation has already exposed the storage error.
     }
@@ -1091,7 +1103,10 @@
     if (!wishlistId) throw new Error('A console wish-list ID is required.');
     return runLocalWishlistOperation('console',
       () => consoleWishlistStore.change({ wishlistId, base, proposed }, retainChanged, proceed),
-      applyConsoleWishlistDocument);
+      applyConsoleWishlistDocument).then((result) => {
+        requestLocalWishlistSync('console');
+        return result;
+      });
   }
 
   function changeMusicWishlist(
@@ -1102,7 +1117,10 @@
     if (!wishlistId) throw new Error('A music wish-list ID is required.');
     return runLocalWishlistOperation('music',
       () => musicWishlistStore.change({ wishlistId, base, proposed }, retainChanged, proceed),
-      applyMusicWishlistDocument);
+      applyMusicWishlistDocument).then((result) => {
+        requestLocalWishlistSync('music');
+        return result;
+      });
   }
 
   async function resolveLocalWishlistConflict(kind: 'console' | 'music', id: string, keepProposed: boolean) {
@@ -1112,8 +1130,137 @@
         : await runLocalWishlistOperation(kind, () => musicWishlistStore.resolve(id, keepProposed), applyMusicWishlistDocument);
       adminError = result === 'changed' ? 'The current entry changed again. Compare the updated versions before deciding.' : '';
       adminMessage = result === 'resolved' ? 'Wish list conflict resolved.' : '';
+      requestLocalWishlistSync(kind);
     } catch (error) {
       console.error('Could not resolve local wish list conflict:', error);
+    }
+  }
+
+  async function fetchSyncedWishlist(path: string, init?: RequestInit): Promise<{ response: Response; data: unknown }> {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 12000);
+    try {
+      const response = await fetch(apiPath(path), { ...init, signal: controller.signal });
+      const data: unknown = response.ok || response.status === 409 ? await response.json() : null;
+      return { response, data };
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  }
+
+  async function synchronizeLocalWishlist<T extends LocalWishlistEntry>(
+    kind: 'console' | 'music',
+    store: ReturnType<typeof createLocalWishlistStore<T>>,
+    applyDocument: (document: LocalWishlistDocument<T>) => void,
+  ) {
+    if (!navigator.locks) throw new Error('Cross-tab locking is unavailable.');
+    await navigator.locks.request(`${store.key}-server-sync`, async () => {
+      const { response, data } = await fetchSyncedWishlist(`/api/wishlist/synced/${kind}`);
+      if (!response.ok) throw new Error(`Wish list load failed (${response.status}).`);
+      const records = store.validateServerRecords(data);
+      const remote = new Map(records.map((record) => [record.wishlistId, record]));
+      let document = (await store.refresh()).document;
+      applyDocument(document);
+      const ids = new Set([
+        ...document.items.map((item) => item.wishlistId), ...document.deleted,
+        ...document.synced.map((entry) => entry.wishlistId), ...remote.keys(),
+      ]);
+      for (const id of ids) {
+        const reconciled = await store.reconcileServer(id, remote.get(id) ?? null, Boolean(adminToken));
+        document = reconciled.document;
+        applyDocument(document);
+        const change = reconciled.result;
+        if (!change || !adminToken) continue;
+        const token = adminToken;
+        const { response: write, data: payload } = await fetchSyncedWishlist(`/api/wishlist/synced/${kind}/changes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify(change),
+        });
+        if (write.status === 401) {
+          if (adminToken === token) {
+            adminToken = '';
+            localStorage.removeItem('ps2-admin-token');
+          }
+          throw new Error('Admin session expired.');
+        }
+        if (write.status === 409) {
+          if (!payload || typeof payload !== 'object' || !('detail' in payload)) {
+            throw new Error('Invalid server wish-list conflict.');
+          }
+          const [current] = store.validateServerRecords([payload.detail]);
+          if (current.wishlistId !== id) throw new Error('Server wish-list ID does not match.');
+          const conflict = await store.reconcileServer(id, current, false);
+          document = conflict.document;
+          applyDocument(document);
+          continue;
+        }
+        if (!write.ok) throw new Error(`Wish list sync failed (${write.status}).`);
+        if (!payload || typeof payload !== 'object' || !('status' in payload) || payload.status !== 'applied') {
+          throw new Error('Invalid server wish-list acknowledgement.');
+        }
+        const [saved] = store.validateServerRecords([payload]);
+        if (saved.wishlistId !== id || saved.revision <= change.baseRevision
+          || !sameWishlistValue(saved.item, change.item)) {
+          throw new Error('Server wish-list acknowledgement does not match the submitted change.');
+        }
+        const acknowledged = await store.acknowledgeServer(saved, change.item);
+        document = acknowledged.document;
+        applyDocument(document);
+        if (!sameWishlistValue(document.items.find((item) => item.wishlistId === id) ?? null, change.item)) {
+          localWishlistSyncRequested[kind] = true;
+        }
+      }
+      const pending = document.deleted.length > 0 || document.items.some((item) => {
+        const base = document.synced.find((entry) => entry.wishlistId === item.wishlistId);
+        return !base || !sameWishlistValue(base.item, item);
+      });
+      const { [kind]: _cleared, ...remaining } = localWishlistSyncErrors;
+      localWishlistSyncErrors = !adminToken && pending
+        ? { ...remaining, [kind]: `${kind} wish list changes are saved in this browser. Log in to sync them.` }
+        : remaining;
+    });
+  }
+
+  function requestLocalWishlistSync(kind: 'console' | 'music') {
+    if (!localWishlistReady[kind]) return;
+    if (localWishlistSyncing[kind]) {
+      localWishlistSyncRequested[kind] = true;
+      return;
+    }
+    localWishlistSyncing[kind] = true;
+    void (async () => {
+      try {
+        do {
+          localWishlistSyncRequested[kind] = false;
+          if (kind === 'console') {
+            await synchronizeLocalWishlist(kind, consoleWishlistStore, applyConsoleWishlistDocument);
+          } else {
+            await synchronizeLocalWishlist(kind, musicWishlistStore, applyMusicWishlistDocument);
+          }
+        } while (localWishlistSyncRequested[kind]);
+      } catch (error) {
+        console.error(`Could not sync the ${kind} wish list:`, error);
+        localWishlistSyncErrors = {
+          ...localWishlistSyncErrors,
+          [kind]: `The ${kind} wish list could not be synced. Browser changes are preserved; retry when connected and logged in.`,
+        };
+      } finally {
+        localWishlistSyncing[kind] = false;
+      }
+    })();
+  }
+
+  async function resolveServerWishlistConflict(kind: 'console' | 'music', id: string, keepProposed: boolean) {
+    try {
+      const result = kind === 'console'
+        ? await runLocalWishlistOperation(kind, () => consoleWishlistStore.resolveServer(id, keepProposed), applyConsoleWishlistDocument)
+        : await runLocalWishlistOperation(kind, () => musicWishlistStore.resolveServer(id, keepProposed), applyMusicWishlistDocument);
+      adminError = result === 'changed' ? 'The local entry changed again. Compare the updated versions before deciding.' : '';
+      adminMessage = result === 'resolved' ? 'Wish list conflict resolved.' : '';
+      requestLocalWishlistSync(kind);
+    } catch (error) {
+      console.error('Could not resolve server wish list conflict:', error);
     }
   }
 
@@ -6463,6 +6610,8 @@
       adminPassword = '';
       adminMessage = 'Admin mode enabled.';
       void syncGameWishlistToServer();
+      requestLocalWishlistSync('console');
+      requestLocalWishlistSync('music');
       await loadAllMedia();
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') {
@@ -6779,6 +6928,12 @@
     window.addEventListener('keydown', handleGlobalEscapeKeydown);
     window.addEventListener('storage', handleGameWishlistStorage);
     window.addEventListener('storage', handleLocalWishlistStorage);
+    const retryLocalWishlistSync = () => {
+      requestLocalWishlistSync('console');
+      requestLocalWishlistSync('music');
+    };
+    window.addEventListener('online', retryLocalWishlistSync);
+    const localWishlistRetryTimer = window.setInterval(retryLocalWishlistSync, 30000);
     void queueBootStart();
 
     void loadAllMedia();
@@ -6793,6 +6948,8 @@
       window.removeEventListener('keydown', handleGlobalEscapeKeydown);
       window.removeEventListener('storage', handleGameWishlistStorage);
       window.removeEventListener('storage', handleLocalWishlistStorage);
+      window.removeEventListener('online', retryLocalWishlistSync);
+      window.clearInterval(localWishlistRetryTimer);
       clearBootRescueTimer();
       clearBootPlaybackRetry();
       clearBootHardFailTimer();
@@ -8376,9 +8533,9 @@
 
     <button type="button" class="admin-launch" on:click={toggleAdminPanel}>{adminOpen ? 'Close' : 'Admin'}</button>
 
-    {#if !adminOpen && (gameWishlistStorageError || gameWishlistLoadError || gameWishlistSyncError || gameWishlistConflicts.length || localWishlistConflicts.length || Object.keys(unreadableWishlistStorage).length || Object.keys(localWishlistStorageErrors).length)}
+    {#if !adminOpen && (gameWishlistStorageError || gameWishlistLoadError || gameWishlistSyncError || gameWishlistConflicts.length || localWishlistConflicts.length || serverWishlistConflicts.length || Object.keys(localWishlistSyncErrors).length || Object.keys(unreadableWishlistStorage).length || Object.keys(localWishlistStorageErrors).length)}
       <div class="wishlist-sync-banner" role="status">
-        <span>{localWishlistConflicts.length || Object.keys(unreadableWishlistStorage).length || Object.keys(localWishlistStorageErrors).length ? 'Wish list needs attention.' : 'Game wish list needs attention.'}</span>
+        <span>{localWishlistConflicts.length || serverWishlistConflicts.length || Object.keys(localWishlistSyncErrors).length || Object.keys(unreadableWishlistStorage).length || Object.keys(localWishlistStorageErrors).length ? 'Wish list needs attention.' : 'Game wish list needs attention.'}</span>
         <button type="button" on:click={() => (adminOpen = true)}>Review</button>
       </div>
     {/if}
@@ -8403,7 +8560,7 @@
   <div class="admin-overlay" role="dialog" aria-modal="true" aria-labelledby="admin-title" tabindex="-1" use:modalFocus transition:popupOverlayTransition>
     <button type="button" class="admin-backdrop" tabindex="-1" aria-hidden="true" aria-label="Close admin panel" on:click={() => (adminOpen = false)}></button>
     <div class="admin-panel" transition:popupPanelTransition>
-      {#if gameWishlistStorageError || gameWishlistLoadError || gameWishlistSyncError || gameWishlistConflicts.length || localWishlistConflicts.length || Object.keys(unreadableWishlistStorage).length || Object.keys(localWishlistStorageErrors).length}
+      {#if gameWishlistStorageError || gameWishlistLoadError || gameWishlistSyncError || gameWishlistConflicts.length || localWishlistConflicts.length || serverWishlistConflicts.length || Object.keys(localWishlistSyncErrors).length || Object.keys(unreadableWishlistStorage).length || Object.keys(localWishlistStorageErrors).length}
         <div class="wishlist-sync-alert" role="alert">
           {#each WISHLIST_KINDS as kind}
             {#if unreadableWishlistStorage[kind]}
@@ -8414,6 +8571,10 @@
             {#if localWishlistStorageErrors[kind] && !unreadableWishlistStorage[kind]}
               <p>{localWishlistStorageErrors[kind]}</p>
               <button type="button" on:click={() => refreshLocalWishlist(kind)}>Retry {kind} wish list storage</button>
+            {/if}
+            {#if localWishlistSyncErrors[kind]}
+              <p>{localWishlistSyncErrors[kind]}</p>
+              <button type="button" on:click={() => requestLocalWishlistSync(kind)}>Retry {kind} wish list sync</button>
             {/if}
           {/each}
           {#each localWishlistConflicts as entry (entry.conflict.id)}
@@ -8430,6 +8591,22 @@
               </details>
               <button type="button" on:click={() => resolveLocalWishlistConflict(entry.kind, entry.conflict.id, true)}>Keep proposed change</button>
               <button type="button" on:click={() => resolveLocalWishlistConflict(entry.kind, entry.conflict.id, false)}>Keep current version</button>
+            </div>
+          {/each}
+          {#each serverWishlistConflicts as entry (`${entry.kind}-${entry.conflict.wishlistId}`)}
+            <div class="wishlist-sync-conflict">
+              <p>{entry.kind === 'console' ? 'Console' : 'Music'} server wish list conflict: {entry.conflict.wishlistId}</p>
+              <details>
+                <summary>Compare local and server versions</summary>
+                <strong>Local change</strong>
+                <pre>{JSON.stringify(entry.conflict.proposed, null, 2)}</pre>
+                <strong>Server version</strong>
+                <pre>{JSON.stringify(entry.conflict.current, null, 2)}</pre>
+                <strong>Original version</strong>
+                <pre>{JSON.stringify(entry.conflict.base, null, 2)}</pre>
+              </details>
+              <button type="button" on:click={() => resolveServerWishlistConflict(entry.kind, entry.conflict.wishlistId, true)}>Keep local change</button>
+              <button type="button" on:click={() => resolveServerWishlistConflict(entry.kind, entry.conflict.wishlistId, false)}>Use server version</button>
             </div>
           {/each}
           {#if gameWishlistStorageError}

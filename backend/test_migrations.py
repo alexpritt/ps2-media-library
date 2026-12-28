@@ -21,7 +21,7 @@ def test_migrations_resume_after_failure_and_do_not_repeat(tmp_path):
                 main.run_schema_migrations()
                 main.run_schema_migrations()
             with engine.begin() as connection:
-                assert len(connection.execute(text("SELECT version FROM schema_migration")).fetchall()) == 13
+                assert len(connection.execute(text("SELECT version FROM schema_migration")).fetchall()) == 14
                 connection.execute(text("INSERT INTO schema_migration (version) VALUES (999)"))
             with pytest.raises(RuntimeError, match="newer application"):
                 main.run_schema_migrations()

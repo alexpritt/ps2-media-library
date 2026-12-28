@@ -1,4 +1,9 @@
 import { test, expect } from '@playwright/test';
+import { mockSyncedWishlists } from './mock-synced-wishlists';
+
+test.beforeEach(async ({ context }) => {
+  await mockSyncedWishlists(context);
+});
 
 for (const section of ['console', 'games', 'music'] as const) {
   test(`bulk ${section} transfer keeps failed items with duplicate names`, async ({ page }) => {

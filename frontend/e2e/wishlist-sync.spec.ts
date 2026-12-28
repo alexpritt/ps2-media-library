@@ -1,4 +1,9 @@
 import { test, expect, type Page } from '@playwright/test';
+import { mockSyncedWishlists } from './mock-synced-wishlists';
+
+test.beforeEach(async ({ context }) => {
+  await mockSyncedWishlists(context);
+});
 
 async function openGameWishlistManager(page: Page) {
   const loaded = page.waitForResponse('**/api/wishlist/games');
@@ -1103,6 +1108,8 @@ for (const replacement of ['missing', 'older'] as const) {
       const before = await page.evaluate(() => localStorage.getItem('ps2-music-wishlist-coordinated-v1'));
       await editTitle(page, 'Original', 'Newer Version');
       await expect(page.locator('.admin-row', { hasText: 'Newer Version' })).toBeVisible();
+      await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('ps2-music-wishlist-coordinated-v1')!)
+        .synced.find((entry: { wishlistId: string }) => entry.wishlistId === 'original')?.item?.title)).toBe('Newer Version');
       const newer = await page.evaluate(() => localStorage.getItem('ps2-music-wishlist-coordinated-v1'));
       await other.goto('/');
       await other.evaluate(({ replacement, before }) => {

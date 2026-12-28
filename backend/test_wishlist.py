@@ -136,6 +136,52 @@ def test_conditional_changes_merge_different_items_and_report_conflicts(tmp_path
         engine.dispose()
 
 
+def test_synced_wishlists_preserve_concurrent_edits_and_deletions(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'synced-wishlist.db'}")
+    try:
+        with patch.object(main, "engine", engine), patch.object(
+            main, "start_pricing_refresh_scheduler"
+        ), TestClient(main.app) as client:
+            login = client.post("/api/admin/login", json={"password": main.ADMIN_PASSWORD})
+            headers = {"Authorization": f"Bearer {login.json()['token']}"}
+            endpoint = "/api/wishlist/synced/music/changes"
+            item = {"wishlistId": "album", "wishlistKind": "music", "category": "Music", "title": "Album"}
+            create = {"wishlistId": "album", "baseRevision": 0, "item": item}
+            assert client.post(endpoint, json=create).status_code == 401
+            assert client.post(endpoint, json={
+                "wishlistId": "missing", "baseRevision": 3, "item": None,
+            }, headers=headers).status_code == 409
+            assert client.post(endpoint, json=create, headers=headers).json()["revision"] == 1
+            assert client.post(endpoint, json=create, headers=headers).json()["revision"] == 1
+            assert client.post(endpoint, json={**create, "baseRevision": 3}, headers=headers).status_code == 409
+            console_list = client.get("/api/wishlist/synced/console")
+            assert console_list.headers["cache-control"] == "no-store"
+            assert console_list.json() == []
+
+            def submit(note):
+                return client.post(endpoint, headers=headers, json={
+                    "wishlistId": "album", "baseRevision": 1, "item": {**item, "notes": note},
+                })
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                responses = list(pool.map(submit, ("one", "two")))
+            assert sorted(response.status_code for response in responses) == [200, 409]
+            winner = client.get("/api/wishlist/synced/music").json()[0]
+            assert winner["revision"] == 2
+            assert winner["item"]["notes"] in ("one", "two")
+            delete = {"wishlistId": "album", "baseRevision": 2, "item": None}
+            assert client.post(endpoint, json=delete, headers=headers).json()["revision"] == 3
+            assert client.post(endpoint, json=create, headers=headers).status_code == 409
+            assert client.get("/api/wishlist/synced/music").json() == [
+                {"wishlistId": "album", "revision": 3, "item": None}
+            ]
+            assert client.post(endpoint, json={**create, "item": {**item, "title": None}}, headers=headers).status_code == 422
+            main.on_startup()
+            assert client.get("/api/wishlist/synced/music").json()[0]["revision"] == 3
+    finally:
+        engine.dispose()
+
+
 class WishlistTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

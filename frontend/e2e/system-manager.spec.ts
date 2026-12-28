@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { mockSyncedWishlists } from './mock-synced-wishlists';
 
 async function loginAsAdmin(page: import('@playwright/test').Page) {
   await page.goto('/');
@@ -100,7 +101,8 @@ test('a failed system refresh retains the last verified list until retry', async
   }
 });
 
-test('a late system response cannot replace a newer refresh', async ({ page }) => {
+test('a late system response cannot replace a newer refresh', async ({ page, context }) => {
+  await mockSyncedWishlists(context);
   const wanted = { wishlistId: 'stale-load', wishlistKind: 'console', id: 'wanted', name: 'Wanted', shortName: 'WNT', logo: 'WNT' };
   await page.addInitScript(item => localStorage.setItem('ps2-console-wishlist', JSON.stringify([item])), wanted);
   let release = () => {};

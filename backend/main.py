@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 from xml.etree.ElementTree import Element
 
 import requests
-from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, StreamingResponse
@@ -872,6 +872,19 @@ class WishlistGameChange(SQLModel):
     item: Optional[dict] = Field(...)
 
 
+class SyncedWishlistEntry(SQLModel, table=True):
+    kind: str = Field(primary_key=True)
+    wishlist_id: str = Field(primary_key=True)
+    revision: int
+    item_json: Optional[str] = None
+
+
+class SyncedWishlistChange(SQLModel):
+    wishlistId: str
+    baseRevision: int = Field(ge=0)
+    item: Optional[dict] = Field(...)
+
+
 class WishlistTransferRecord(SQLModel, table=True):
     wishlist_kind: str = Field(primary_key=True)
     wishlist_id: str = Field(primary_key=True)
@@ -1132,6 +1145,11 @@ def ensure_system_display_order_column() -> None:
                 connection.execute(text("UPDATE gamesystem SET display_order = :order WHERE id = :id"), {"order": order, "id": system_id})
 
 
+def ensure_synced_wishlist_table() -> None:
+    with engine.begin() as connection:
+        SyncedWishlistEntry.__table__.create(connection, checkfirst=True)
+
+
 _migration_lock = threading.Lock()
 
 
@@ -1150,6 +1168,7 @@ def schema_migrations() -> tuple:
         (11, ensure_system_appearance_preset_column),
         (12, ensure_system_is_cartridge_inferred_column),
         (13, ensure_system_display_order_column),
+        (14, ensure_synced_wishlist_table),
     )
 
 
@@ -4990,6 +5009,61 @@ def bulk_upload_music(payload: BulkMusicRequest, authorization: Optional[str] = 
 
 
 # ── WISHLIST MANAGEMENT ──
+
+def synced_wishlist_entry(entry: SyncedWishlistEntry) -> dict:
+    return {
+        "wishlistId": entry.wishlist_id,
+        "revision": entry.revision,
+        "item": json.loads(entry.item_json) if entry.item_json is not None else None,
+    }
+
+
+@app.get("/api/wishlist/synced/{kind}")
+def get_synced_wishlist(kind: Literal["console", "music"], response: Response) -> List[dict]:
+    response.headers["Cache-Control"] = "no-store"
+    with Session(engine) as session:
+        entries = session.exec(
+            select(SyncedWishlistEntry).where(SyncedWishlistEntry.kind == kind)
+        ).all()
+        return [synced_wishlist_entry(entry) for entry in entries]
+
+
+@app.post("/api/wishlist/synced/{kind}/changes")
+def change_synced_wishlist(
+    kind: Literal["console", "music"],
+    change: SyncedWishlistChange,
+    authorization: Optional[str] = Header(default=None),
+) -> dict:
+    require_admin(authorization)
+    wishlist_id = change.wishlistId
+    if not wishlist_id.strip():
+        raise HTTPException(status_code=422, detail="A valid wish list ID is required.")
+    if change.item is not None:
+        label = "name" if kind == "console" else "title"
+        if (change.item.get("wishlistId") != wishlist_id
+            or not isinstance(change.item.get(label), str)):
+            raise HTTPException(status_code=422, detail="Invalid wish list item.")
+
+    with Session(engine) as session:
+        session.exec(text("BEGIN IMMEDIATE"))
+        entry = session.get(SyncedWishlistEntry, (kind, wishlist_id))
+        current = synced_wishlist_entry(entry) if entry else {
+            "wishlistId": wishlist_id, "revision": 0, "item": None,
+        }
+        if current["revision"] != change.baseRevision:
+            if entry is not None and current["revision"] > change.baseRevision and current["item"] == change.item:
+                return {"status": "applied", **current}
+            raise HTTPException(status_code=409, detail={"message": "Wish list item changed.", **current})
+        if entry is None:
+            entry = SyncedWishlistEntry(kind=kind, wishlist_id=wishlist_id, revision=1)
+        else:
+            entry.revision += 1
+        entry.item_json = json.dumps(change.item, separators=(",", ":"), ensure_ascii=False) if change.item is not None else None
+        session.add(entry)
+        session.commit()
+        session.refresh(entry)
+        return {"status": "applied", **synced_wishlist_entry(entry)}
+
 
 def _wishlist_game_to_dict(wg: WishlistGame) -> dict:
     return {

@@ -1,4 +1,9 @@
 import { test, expect } from '@playwright/test';
+import { mockSyncedWishlists } from './mock-synced-wishlists';
+
+test.beforeEach(async ({ context }) => {
+  await mockSyncedWishlists(context);
+});
 
 async function loginAsAdminInLibrary(page: import('@playwright/test').Page) {
   await page.route('**/api/launchbox/search', route => route.fulfill({ json: { results: [] } }));
