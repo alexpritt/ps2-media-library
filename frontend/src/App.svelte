@@ -3147,6 +3147,15 @@
     adminMessage = '';
   }
 
+  async function readFetchToolResponse(response: Response) {
+    try {
+      return await response.json();
+    } catch (error) {
+      if (response.ok) throw error;
+      return { detail: `Request failed (HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''}).` };
+    }
+  }
+
   function applyGameFetchToWishlistItem(item: WishlistMediaItem, fetched: any, mode: 'art' | 'details' | 'all', force: boolean): WishlistMediaItem {
     const next = { ...item };
     if (mode === 'art' || mode === 'all') {
@@ -3356,7 +3365,7 @@
           updateFetchToolState(key, { errorText: 'Session expired. Log in again.' });
           break;
         }
-        const payload = await response.json();
+        const payload = await readFetchToolResponse(response);
         if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
         if (!response.ok) {
           errors += 1;
@@ -3436,7 +3445,7 @@
               updateFetchToolState(key, { errorText: 'Session expired. Log in again.' });
               break;
             }
-            const payload = await response.json();
+            const payload = await readFetchToolResponse(response);
             if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
             if (response.ok && wishlistFetchTargetChanged(wishlistKind, item)) {
               errors += 1;
@@ -3483,7 +3492,7 @@
               updateFetchToolState(key, { errorText: 'Session expired. Log in again.' });
               break;
             }
-            const payload = await response.json();
+            const payload = await readFetchToolResponse(response);
             if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
             if (response.ok) {
               const nextItem = spec.mode === 'price'
@@ -3557,7 +3566,9 @@
       progress: 100,
       updatedCount,
       statusText: `Done. Updated ${updatedCount}/${total}.`,
-      errorText: errors > 0 ? `${errors} item${errors === 1 ? '' : 's'} failed. See latest error above.` : fetchToolStates[key].errorText,
+      errorText: errors > 0
+        ? `${errors} item${errors === 1 ? '' : 's'} failed. Latest error: ${fetchToolStates[key].errorText}`
+        : fetchToolStates[key].errorText,
     });
     fetchToolsBusy = false;
     await Promise.all([loadAllMedia(), loadMedia()]);

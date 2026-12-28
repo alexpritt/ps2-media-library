@@ -81,6 +81,34 @@ class MediaCrudTests(unittest.TestCase):
         missing_res = self.client.get(f"/api/media/{item_id}")
         self.assertEqual(missing_res.status_code, 404)
 
+    def test_title_only_game_fetch_does_not_update_matching_collection_item(self):
+        created = self._create_item(title=f"Fetch Preview {uuid4()}", notes="Personal notes").json()
+        item_id = created["id"]
+        fetched = {
+            "title": created["title"], "platform": created["platform"],
+            "notes": "Provider notes", "coverImage": "new cover", "data_source": "launchbox",
+        }
+        try:
+            with patch.object(main, "fetch_game_data_with_fallback", return_value=fetched):
+                response = self.client.post(
+                    "/api/launchbox/game-data",
+                    json={"title": created["title"], "platform": created["platform"]},
+                    headers=self.headers,
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["notes"], "Provider notes")
+                self.assertEqual(self.client.get(f"/api/media/{item_id}").json(), created)
+
+                response = self.client.post(
+                    "/api/launchbox/game-data",
+                    json={"title": created["title"], "platform": created["platform"], "item_id": item_id},
+                    headers=self.headers,
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(self.client.get(f"/api/media/{item_id}").json()["notes"], "Provider notes")
+        finally:
+            self.client.delete(f"/api/media/{item_id}", headers=self.headers)
+
     def test_collection_stream_preserves_filters_and_large_artwork(self):
         title = f"Stream {uuid4()}"
         image = "data:image/jpeg;base64," + "A" * 100000

@@ -1492,9 +1492,15 @@ def launchbox_detail_payload(title: str, platform: str, launchbox_url: Optional[
     except HTTPException as exc:
         if exc.status_code == 409:
             raise
+        logger.warning("LaunchBox lookup failed with HTTP %s", exc.status_code)
         errors.append(str(exc.detail))
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        logger.warning("LaunchBox request failed with HTTP %s", status or "unknown")
+        errors.append(f"LaunchBox returned HTTP {status}." if status else "LaunchBox returned an HTTP error.")
     except requests.RequestException as exc:
-        errors.append(str(exc))
+        logger.warning("LaunchBox request failed: %s", type(exc).__name__)
+        errors.append(f"LaunchBox request failed ({type(exc).__name__}).")
 
     metadata_match = find_launchbox_metadata_match(title, platform)
     if metadata_match:
@@ -1601,7 +1607,7 @@ def fetch_game_data_with_fallback(title: str, platform: str) -> dict:
         payload["launchbox_unavailable_resources"] = unavailable_resources
         payload["launchbox_status"] = launchbox_unavailable_status_message(unavailable_resources, platform)
         return payload
-    except Exception as exc:
+    except (HTTPException, requests.RequestException) as exc:
         if isinstance(exc, HTTPException) and exc.status_code == 409:
             raise
         igdb_payload = fetch_igdb_game_data(title, platform)
@@ -1638,11 +1644,12 @@ def fetch_game_data_with_fallback(title: str, platform: str) -> dict:
             except Exception:
                 pass
 
+        primary_error = str(exc.detail) if isinstance(exc, HTTPException) else f"Request failed ({type(exc).__name__})."
         raise HTTPException(
             status_code=502,
             detail=(
-                "Could not fetch game data. LaunchBox is unavailable and no approved "
-                "fallback source (IGDB/Wikidata) returned a match."
+                f"Could not fetch game data. {primary_error} "
+                "No approved fallback source (IGDB/Wikidata) returned a match."
             ),
         ) from exc
 
@@ -4138,22 +4145,23 @@ def fetch_game_data(payload: LaunchboxGameDataRequest, authorization: Optional[s
     else:
         fetched = fetch_game_data_with_fallback(title, platform)
 
-    with Session(engine) as session:
-        item_to_update = find_cached_game_item(session, title, platform, payload.item_id)
-        if item_to_update:
-            apply_fetched_game_data_to_item(item_to_update, fetched)
+    if payload.item_id is not None:
+        with Session(engine) as session:
+            item_to_update = find_cached_game_item(session, title, platform, payload.item_id)
+            if item_to_update:
+                apply_fetched_game_data_to_item(item_to_update, fetched)
 
-            session.add(item_to_update)
-            session.commit()
-            session.refresh(item_to_update)
-            data = media_item_to_game_data(item_to_update)
-            data["data_source"] = fetched.get("data_source", "launchbox")
-            data["is_partial_fallback"] = bool(fetched.get("is_partial_fallback"))
-            data["completeness"] = fetched.get("completeness")
-            data["launchbox_completeness"] = fetched.get("launchbox_completeness")
-            data["launchbox_unavailable_resources"] = fetched.get("launchbox_unavailable_resources", [])
-            data["launchbox_status"] = fetched.get("launchbox_status", "")
-            return data
+                session.add(item_to_update)
+                session.commit()
+                session.refresh(item_to_update)
+                data = media_item_to_game_data(item_to_update)
+                data["data_source"] = fetched.get("data_source", "launchbox")
+                data["is_partial_fallback"] = bool(fetched.get("is_partial_fallback"))
+                data["completeness"] = fetched.get("completeness")
+                data["launchbox_completeness"] = fetched.get("launchbox_completeness")
+                data["launchbox_unavailable_resources"] = fetched.get("launchbox_unavailable_resources", [])
+                data["launchbox_status"] = fetched.get("launchbox_status", "")
+                return data
 
     fetched["launchbox_completeness"] = fetched.get("launchbox_completeness")
     fetched["launchbox_unavailable_resources"] = fetched.get("launchbox_unavailable_resources", [])

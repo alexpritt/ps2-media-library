@@ -2,11 +2,35 @@ import unittest
 from unittest.mock import patch
 
 from fastapi import HTTPException
+import requests
 
 import main
 
 
 class CoverPriorityTests(unittest.TestCase):
+    def test_upstream_http_failure_is_reported_when_fallbacks_find_no_match(self):
+        response = requests.Response()
+        response.status_code = 403
+        error = requests.HTTPError("provider refused request", response=response)
+        with patch.object(main, "fetch_launchbox_game_data", side_effect=error), patch.object(
+            main, "find_launchbox_metadata_match", return_value=None
+        ), patch.object(main, "fetch_igdb_game_data", return_value=None), patch.object(
+            main, "ENABLE_KEYLESS_METADATA_FALLBACK", False
+        ), self.assertLogs("ps2-media-library", level="WARNING") as logs:
+            with self.assertRaises(HTTPException) as context:
+                main.fetch_game_data_with_fallback("Example Game", "PlayStation 2")
+        self.assertEqual(context.exception.status_code, 502)
+        self.assertIn("LaunchBox returned HTTP 403", context.exception.detail)
+        self.assertIn("HTTP 403", logs.output[0])
+
+    def test_unexpected_error_is_not_misreported_as_provider_outage(self):
+        with patch.object(main, "launchbox_detail_payload", side_effect=ValueError("unexpected data")), patch.object(
+            main, "fetch_igdb_game_data"
+        ) as fallback:
+            with self.assertRaisesRegex(ValueError, "unexpected data"):
+                main.fetch_game_data_with_fallback("Example Game", "PlayStation 2")
+        fallback.assert_not_called()
+
     def test_ambiguous_launchbox_match_is_not_replaced_by_fallback(self):
         ambiguity = HTTPException(status_code=409, detail="Select a match")
         with patch.object(main, "fetch_launchbox_game_data", side_effect=ambiguity), patch.object(

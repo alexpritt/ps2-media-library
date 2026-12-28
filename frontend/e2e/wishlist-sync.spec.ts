@@ -281,6 +281,43 @@ test('fetch tools report invalid wish-list responses instead of claiming no upda
   await expect(row.locator('.fetch-tool-error')).toContainText('1 item failed');
 });
 
+for (const target of ['owned', 'owned provider', 'game wishlist', 'music wishlist'] as const) {
+  test(`fetch tools retain HTTP errors for ${target}`, async ({ page }) => {
+    const game = target === 'game wishlist';
+    const owned = target.startsWith('owned');
+    const item = {
+      id: owned ? 987 : -1, wishlistId: 'http-error', wishlistKind: game ? 'games' : 'music',
+      title: 'Fetch Target', category: game ? 'Games' : 'Music', platform: 'PlayStation 2',
+      artist: 'Artist', genre: '',
+    };
+    if (!owned) {
+      const key = game ? 'ps2-game-wishlist' : 'ps2-music-wishlist';
+      await page.addInitScript(({ key, item }) => localStorage.setItem(key, JSON.stringify([item])), { key, item });
+    }
+    await page.route('**/api/media', route => route.fulfill({ json: owned ? [item] : [] }));
+    await page.route('**/api/wishlist/games', route => route.fulfill({ json: [] }));
+    const endpoint = owned ? '**/api/fetch-tools/music/987'
+      : game ? '**/api/launchbox/game-data' : '**/api/fetch-tools/music-preview';
+    const message = target === 'owned provider' ? 'Provider refused the request.' : 'HTTP 502';
+    await page.route(endpoint, route => target === 'owned provider'
+      ? route.fulfill({ status: 503, json: { detail: message } })
+      : route.fulfill({ status: 502, contentType: 'text/html', body: 'Bad gateway' }));
+
+    await page.goto('/');
+    await page.locator('.boot-screen').press('Space');
+    await page.getByRole('button', { name: 'Games', exact: true }).click();
+    await page.locator('.admin-launch').click();
+    await page.locator('#admin-password').fill('test-admin-password');
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await page.locator('.admin-hub-card', { hasText: 'Fetch Tools' }).click();
+    const row = page.locator('.fetch-tool-row', { hasText: game ? 'Game Art' : 'Album Art' });
+    await row.getByRole('button', { name: 'Fetch Empty Only' }).click();
+    await expect(row.locator('.fetch-tool-status')).toHaveText('Done. Updated 0/1.');
+    await expect(row.locator('.fetch-tool-result-item')).toContainText(message);
+    await expect(row.locator('.fetch-tool-error')).toContainText(`Latest error: ${target === 'owned provider' ? message : 'Request failed (HTTP 502'}`);
+  });
+}
+
 for (const action of ['cancel', 'close'] as const) {
   test(`${action} prevents an in-flight wish-list fetch from applying its result`, async ({ page }) => {
     const item = {
