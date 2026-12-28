@@ -23,9 +23,81 @@ test.describe('admin auth', () => {
     await skipBootToConsole(page);
 
     await page.locator('.admin-launch').click();
+    await expect(page.getByRole('dialog', { name: 'Admin Access' })).toBeVisible();
     await page.locator('#admin-password').fill('test-admin-password');
     await page.getByRole('button', { name: 'Log In' }).click();
 
     await expect(page.locator('.admin-hub-card').first()).toBeVisible();
+    await expect(page.getByRole('dialog', { name: 'Admin Hub' })).toBeVisible();
+    await page.locator('.admin-hub-card', { hasText: 'System Manager' }).click();
+    await expect(page.getByRole('dialog', { name: 'System Manager' })).toBeVisible();
+  });
+
+  test('Escape closes Fetch Tools without closing the admin hub', async ({ page }) => {
+    await skipBootToConsole(page);
+    await page.locator('.admin-launch').click();
+    await page.locator('#admin-password').fill('test-admin-password');
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await page.locator('.admin-hub-card', { hasText: 'Fetch Tools' }).click();
+    await expect(page.getByRole('dialog', { name: 'Fetch tools' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog', { name: 'Fetch tools' })).toHaveCount(0);
+    await expect(page.getByRole('dialog', { name: 'Admin Hub' })).toBeVisible();
+  });
+
+  test('keyboard focus stays in the active dialog and returns to its opener', async ({ page }) => {
+    await skipBootToConsole(page);
+    const launcher = page.locator('.admin-launch');
+    await launcher.click();
+    const password = page.locator('#admin-password');
+    const closeAdmin = page.locator('.admin-panel .popup-close');
+    await expect(password).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(closeAdmin).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(page.getByRole('button', { name: 'Log In' })).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(closeAdmin).toBeFocused();
+
+    await password.fill('test-admin-password');
+    await page.getByRole('button', { name: 'Log In' }).click();
+    const fetchTools = page.locator('.admin-hub-card', { hasText: 'Fetch Tools' });
+    await expect(fetchTools).toBeVisible();
+    await fetchTools.click();
+    const toolsDialog = page.getByRole('dialog', { name: 'Fetch tools' });
+    await expect(toolsDialog.locator('.popup-close')).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect.poll(() => toolsDialog.evaluate(element => element.contains(document.activeElement))).toBe(true);
+    await page.keyboard.press('Tab');
+    await expect(toolsDialog.locator('.popup-close')).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(toolsDialog).toHaveCount(0);
+    await expect(fetchTools).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog', { name: 'Admin Hub' })).toHaveCount(0);
+    await expect(launcher).toBeFocused();
+  });
+
+  test('Fetch Tools controls fit on mobile and desktop', async ({ page }) => {
+    await skipBootToConsole(page);
+    await page.locator('.admin-launch').click();
+    await page.locator('#admin-password').fill('test-admin-password');
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await page.locator('.admin-hub-card', { hasText: 'Fetch Tools' }).click();
+    const panel = page.locator('.fetch-tools-panel');
+    for (const width of [390, 1280]) {
+      await page.setViewportSize({ width, height: 844 });
+      await expect.poll(() => panel.evaluate(element => {
+        const bounds = element.getBoundingClientRect();
+        return bounds.left >= 0 && bounds.right <= window.innerWidth
+          && element.scrollWidth <= element.clientWidth;
+      })).toBe(true);
+      for (const title of ['Game Art', 'Album Price']) {
+        const row = panel.locator('.fetch-tool-row', { hasText: title });
+        await row.scrollIntoViewIfNeeded();
+        await expect(row.getByRole('button', { name: 'Fetch Empty Only' })).toBeInViewport();
+        await expect(row.getByRole('button', { name: 'Re-fetch All' })).toBeInViewport();
+      }
+    }
   });
 });

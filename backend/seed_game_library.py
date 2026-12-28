@@ -398,7 +398,7 @@ def sync_wishlist(
     resp = session.put(
         f"{base_url}/api/wishlist/games/sync",
         json=wishlist_items,
-        headers={"Authorization": "Bearer " + token},
+        headers={"Authorization": "Bearer " + token, "X-Confirm-Wishlist-Replacement": "true"},
         timeout=60,
     )
     resp.raise_for_status()

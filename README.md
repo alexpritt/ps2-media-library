@@ -1,6 +1,6 @@
 # PS2 Media Library
 
-Small freeware-style app for managing a physical game/music collection today, with room to grow into an emulator boot manager workflow.
+Small freeware-style app for managing a physical game and music collection.
 
 ## What It Does
 
@@ -9,6 +9,10 @@ Small freeware-style app for managing a physical game/music collection today, wi
 - Search and player-count filtering in the game library
 - Per-console visual case/disc styles for a media-shelf look
 - Admin mode for add/edit/delete, bulk upload, and console management
+- Editing collection entries preserves unedited metadata, and artwork can be removed from the editor.
+- Completed bulk wish-list transfers remove only entries that were successfully added, even when titles match.
+- Transfers retain entries changed during the request when the change is detected; review the library before retrying them.
+- Unconfirmed bulk transfers and wish-list storage failures are reported so the library can be checked before retrying.
 - Metadata + artwork helpers (games: LaunchBox -> IGDB -> Libretro, music: Deezer)
 
 ## Recent Updates
@@ -57,11 +61,41 @@ npm run dev
 
 The Vite dev server now proxies `/api/*` to `http://127.0.0.1:8000` by default, so running the backend on port `8000` is enough for local end-to-end testing.
 
-Optional production build check:
+Startup no longer creates sample games. Previously generated "Case Fit Test" entries remain in the database until removed in the app.
+Existing system appearance and display-order customizations are preserved across restarts.
+Built-in systems deleted through the app stay deleted on restart; they can be added again manually. Deletions made before this update may need to be repeated once.
+Removing a system does not delete its games or wish-list entries. Re-add a system with the same name to see them in the console view again.
+Renaming a system updates its owned games and synced game wish-list entries. Browser-only or pending wish-list edits may need manual review.
+New systems, including console wish-list transfers, must have unique names ignoring case because games reference systems by name. Existing duplicate names are left untouched; resolve ambiguity before renaming.
+If a library cannot be loaded, the app shows an error and a Retry button rather than treating it as empty.
+The console overview also marks collection totals unavailable and offers Retry if the collection-wide request fails.
+If the system list cannot be loaded, the app warns that the displayed list may be outdated, retains the last verified list when available, and blocks system-manager changes until Retry succeeds.
+System Manager lists loaded games whose platform does not exactly match an owned system name, including case or whitespace differences. Edit those platforms or re-add a matching system; the app does not automatically rewrite them.
+
+Game wish-list edits sync individually while logged in. Edits to different games merge; conflicting edits to the same game are kept locally for review in Admin. Unsynced changes remain in the browser and retry after login or reload. Previously saved browser-only entries remain local until edited and synced, which may require conflict review.
+Console and music wish lists remain browser-local. Updated tabs in the same browser profile and origin merge edits to different entries; competing edits to one entry are saved for review in Admin and survive reloads. They do not sync between devices or browser profiles. The browser must support Web Locks in a secure context (HTTPS or localhost); if locking or storage is unavailable, local writes and transfers are blocked rather than performed without coordination.
+Reload all old app tabs before editing local wish lists. The app attempts to reconcile detectable writes to the older storage keys, but old tabs do not use the lock and simultaneous old-client writes cannot be protected. Clearing site data or changing browsers can lose browser-only entries and unsynced changes.
+If stored wish-list data is malformed, has missing names or titles, or has missing or duplicate IDs, the app leaves it untouched and blocks writes and transfers for that list in the current tab. Back up the browser site data, restore a valid list, and reload; copy any unsaved edits first. For a temporary console or music storage-write failure, keep the tab open, free space and retry storage, then save the retained draft again.
+
+Editing a game or music wish-list entry preserves its pricing and other metadata not exposed by the editor.
+Moving an entry into the collection retains its existing metadata and saved pricing; items without saved pricing still get an initial price lookup.
+Transfers prevent concurrent submissions in the same tab and skip entries already confirmed as added in that tab. For transfers using the updated app, the server also records the wish-list ID in the same transaction as the owned item. A retry of that ID is rejected even after a reload or deletion of the owned item; check the library before removing the wish-list entry. To deliberately add it again after review, create a new wish-list entry. These records do not sync the browser-only console or music wish lists.
+This durable protection does not cover transfers sent by older tabs or transfers completed before this update. Always check the library after an unconfirmed result. Console and music transfers retain an entry if it changed before the coordinated removal.
+Bulk uploads are not protected against duplicate submissions. If a response is lost, the server errors, or a successful response is invalid, the result is unconfirmed: check the library before retrying that line. The app does not automatically retry another upload endpoint.
+Game wish-list format and region fields now sync and participate in conflict detection. Values lost before this update cannot be recovered from the server.
+Fetch Tools checks for wish-list changes before applying fetched data; conflicting music results are saved for review. Cancelling or closing the tools does not undo completed updates, and an already-sent owned-item request may still finish on the server.
+LaunchBox metadata ZIP parsing preserves available month and day information in supported release-date formats.
+
+Deploy the backend before the frontend, then reload all open app tabs before transferring items. An older backend cannot process transfers from the updated frontend; older tabs use the previous unprotected transfer endpoints. Older tabs will no longer sync their game wish-list edits after the backend upgrade; retain or back up any browser-only changes before reloading. The old whole-list sync endpoint now requires the `X-Confirm-Wishlist-Replacement: true` header because it deletes omitted entries. The optional `backend/seed_game_library.py` script explicitly opts into that destructive replacement.
+
+Optional frontend type and production build checks:
 
 ```bash
+npm run check
 npm run build
 ```
+
+For browser tests, run `npm run test:e2e` from `frontend`. They use a temporary database and dedicated ports 14765 and 18765; the run stops if either port is already in use. Test results are kept in unique `frontend/test-results` subdirectories. The repository-level `.venv` must have the backend dependencies installed.
 
 ## Environment Notes
 
@@ -69,7 +103,7 @@ npm run build
 - Set admin auth via `ADMIN_PASSWORD` or `ADMIN_PASSWORD_HASH`.
 - Optional boot intro sources: `VITE_BOOT_INTRO_SRC` (full intro) and `VITE_BOOT_MOBILE_SRC` (lighter mobile fallback)
 
-If `VITE_BOOT_INTRO_SRC` is not set, the frontend falls back to the hosted R2 intro at `https://media.theavenoircollection.com/ps2-intro1080.mp4`.
+If `VITE_BOOT_INTRO_SRC` is not set, the frontend falls back to the hosted R2 intro at `https://media.theavenoircollection.com/ps2-intro.mov`.
 
 Set `VITE_BOOT_MOBILE_SRC` to a smaller MP4 (for example `https://media.theavenoircollection.com/ps2-intro720.mp4`) so mobile and constrained-network clients can avoid stalling on the full intro.
 
@@ -79,6 +113,12 @@ Set `VITE_BOOT_MOBILE_SRC` to a smaller MP4 (for example `https://media.theaveno
 - Backend: deploy `backend/` to Fly.io with `backend/fly.toml`
 - Persistent DB on Fly: mount volume and set `DATABASE_PATH=/data/media.db`
 
+## Backups
+
+Back up the SQLite database separately from browser-local wish lists. Use SQLite's online backup API for a consistent database snapshot, or stop all writers before copying the database. Do not copy only a live database file while writes are occurring. Keep backups outside the application volume and verify a copy in a separate test instance before restoring. Before any restore, stop writers and preserve the current database too.
+
+Console and music wish lists, browser-only game entries, and unsynced changes are stored in browser site data, not in the database backup. Before clearing it, changing browsers, or deploying the sync update, use the browser's developer tools to save the values of `ps2-console-wishlist`, `ps2-console-wishlist-coordinated-v1`, `ps2-music-wishlist`, `ps2-music-wishlist-coordinated-v1`, `ps2-game-wishlist`, and each `ps2-game-wishlist-change-*` key for the app's origin. The coordinated documents contain the current console and music entries and unresolved conflicts; the older keys are retained for migration and reconciliation. Do not include the admin token. Close app tabs and compare with current data before restoring saved values so newer edits are not overwritten.
+
 ## Intended Direction
 
-Use it as a clean personal media library now. If you want, extend it later into a launch flow that boots directly into local emulator targets per title.
+Keep the focus on organizing and exploring a physical game and music collection.

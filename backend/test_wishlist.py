@@ -1,8 +1,139 @@
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from sqlmodel import create_engine
 
 import main
+
+
+def test_existing_wishlist_database_migrates_metadata_and_detects_conflicts(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'old-wishlist.db'}")
+    try:
+        with engine.begin() as connection:
+            connection.execute(main.text("""
+                CREATE TABLE wishlistgame (
+                    id INTEGER PRIMARY KEY, wishlist_id VARCHAR NOT NULL UNIQUE,
+                    title VARCHAR NOT NULL, category VARCHAR NOT NULL, platform VARCHAR,
+                    genre VARCHAR, genres VARCHAR, year_released INTEGER, release_date VARCHAR,
+                    rating VARCHAR, players INTEGER, cooperative VARCHAR, artist VARCHAR,
+                    publisher VARCHAR, cover_image VARCHAR, spine_image VARCHAR, disc_image VARCHAR,
+                    tags VARCHAR, notes VARCHAR, star_rating INTEGER, price_data_json VARCHAR,
+                    price_last_fetched_at VARCHAR, sort_order INTEGER NOT NULL
+                )
+            """))
+            connection.execute(main.text("""
+                INSERT INTO wishlistgame (wishlist_id, title, category, notes, sort_order)
+                VALUES ('old-entry', 'Existing Game', 'Games', 'keep me', 0)
+            """))
+        with patch.object(main, "engine", engine), patch.object(
+            main, "fetch_image_data_uri", return_value=None
+        ), patch.object(main, "start_pricing_refresh_scheduler"), TestClient(main.app) as client:
+            main.on_startup()
+            login = client.post("/api/admin/login", json={"password": main.ADMIN_PASSWORD})
+            headers = {"Authorization": f"Bearer {login.json()['token']}"}
+            old = client.get("/api/wishlist/games").json()[0]
+            assert old["title"] == "Existing Game"
+            assert old["notes"] == "keep me"
+            assert old["format"] is None
+            assert old["region"] is None
+
+            updated = {**old, "format": "Disc", "region": "NTSC-U"}
+            change = {"wishlistId": "old-entry", "base": old, "item": updated}
+            response = client.post("/api/wishlist/games/changes/apply", json=change, headers=headers)
+            assert response.status_code == 200
+            assert response.json()["item"]["format"] == "Disc"
+            assert response.json()["item"]["region"] == "NTSC-U"
+            assert client.post("/api/wishlist/games/changes/apply", json=change, headers=headers).status_code == 200
+
+            stale = {"wishlistId": "old-entry", "base": old, "item": {**old, "notes": "stale edit"}}
+            conflict = client.post("/api/wishlist/games/changes/apply", json=stale, headers=headers)
+            assert conflict.status_code == 409
+            assert conflict.json()["detail"]["current"]["region"] == "NTSC-U"
+            main.on_startup()
+            stored = client.get("/api/wishlist/games").json()[0]
+            assert (stored["format"], stored["region"], stored["notes"]) == ("Disc", "NTSC-U", "keep me")
+    finally:
+        engine.dispose()
+
+
+def test_invalid_sync_preserves_all_existing_wishlist_items(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'wishlist.db'}")
+    try:
+        with patch.object(main, "engine", engine), patch.object(
+            main, "fetch_image_data_uri", return_value=None
+        ), patch.object(main, "start_pricing_refresh_scheduler"), TestClient(main.app) as client:
+            login = client.post("/api/admin/login", json={"password": main.ADMIN_PASSWORD})
+            headers = {"Authorization": f"Bearer {login.json()['token']}"}
+            for item_id, title in [("first", "First Game"), ("second", "Second Game")]:
+                response = client.post(
+                    f"/api/wishlist/games/{item_id}", json={"title": title}, headers=headers
+                )
+                assert response.status_code == 200
+
+            first = {"wishlistId": "first", "title": "Changed Title"}
+            response = client.put("/api/wishlist/games/sync", json=[first], headers=headers)
+            assert response.status_code == 428
+            replacement_headers = {**headers, "X-Confirm-Wishlist-Replacement": "true"}
+            for invalid in [{"title": "Missing ID"}, {"wishlistId": "  "}, {"wishlistId": "first"}]:
+                response = client.put(
+                    "/api/wishlist/games/sync", json=[first, invalid], headers=replacement_headers
+                )
+                assert response.status_code == 422
+                items = client.get("/api/wishlist/games").json()
+                assert [(item["wishlistId"], item["title"]) for item in items] == [
+                    ("first", "First Game"), ("second", "Second Game")
+                ]
+    finally:
+        engine.dispose()
+
+
+def test_conditional_changes_merge_different_items_and_report_conflicts(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'changes.db'}")
+    try:
+        with patch.object(main, "engine", engine), patch.object(
+            main, "fetch_image_data_uri", return_value=None
+        ), patch.object(main, "start_pricing_refresh_scheduler"), TestClient(main.app) as client:
+            login = client.post("/api/admin/login", json={"password": main.ADMIN_PASSWORD})
+            headers = {"Authorization": f"Bearer {login.json()['token']}"}
+            for item_id in ("first", "second"):
+                assert client.post(
+                    f"/api/wishlist/games/{item_id}", json={"title": item_id}, headers=headers
+                ).status_code == 200
+            original = {item["wishlistId"]: item for item in client.get("/api/wishlist/games").json()}
+
+            first_update = {**original["first"], "notes": "server edit"}
+            assert client.post("/api/wishlist/games/first", json=first_update, headers=headers).status_code == 200
+            second_update = {**original["second"], "notes": "different item"}
+            change = {"wishlistId": "second", "base": original["second"], "item": second_update}
+            assert client.post("/api/wishlist/games/changes/apply", json=change, headers=headers).status_code == 200
+            assert client.post("/api/wishlist/games/changes/apply", json=change, headers=headers).status_code == 200
+
+            conflicting = {"wishlistId": "first", "base": original["first"], "item": {
+                **original["first"], "notes": "local edit"
+            }}
+            response = client.post("/api/wishlist/games/changes/apply", json=conflicting, headers=headers)
+            assert response.status_code == 409
+            assert response.json()["detail"]["current"]["notes"] == "server edit"
+            conflicting["base"] = response.json()["detail"]["current"]
+            assert client.post("/api/wishlist/games/changes/apply", json=conflicting, headers=headers).status_code == 200
+            stale_delete = {"wishlistId": "second", "base": original["second"], "item": None}
+            assert client.post("/api/wishlist/games/changes/apply", json=stale_delete, headers=headers).status_code == 409
+            items = {item["wishlistId"]: item for item in client.get("/api/wishlist/games").json()}
+            assert items["first"]["notes"] == "local edit"
+            assert items["second"]["notes"] == "different item"
+
+            def submit(note):
+                return client.post("/api/wishlist/games/changes/apply", headers=headers, json={
+                    "wishlistId": "first", "base": items["first"], "item": {**items["first"], "notes": note}
+                })
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                responses = list(pool.map(submit, ("concurrent one", "concurrent two")))
+            assert sorted(response.status_code for response in responses) == [200, 409]
+    finally:
+        engine.dispose()
 
 
 class WishlistTests(unittest.TestCase):
@@ -53,7 +184,7 @@ class WishlistTests(unittest.TestCase):
         sync_res = self.client.put(
             "/api/wishlist/games/sync",
             json=[{"wishlistId": "sync-new-item", "title": "Sync New Game", "category": "Games"}],
-            headers=self.headers,
+            headers={**self.headers, "X-Confirm-Wishlist-Replacement": "true"},
         )
         self.assertEqual(sync_res.status_code, 200)
         self.assertEqual(sync_res.json()["synced"], 1)

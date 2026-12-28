@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, Iterator, List, Literal, Optional, Tuple
 from difflib import SequenceMatcher
 import secrets
 import base64
@@ -15,6 +15,7 @@ from defusedxml import ElementTree as ET
 import zipfile
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
+from xml.etree.ElementTree import Element
 
 import requests
 try:
@@ -371,7 +372,7 @@ def try_download_launchbox_metadata_zip() -> Tuple[Optional[bytes], Optional[str
 def parse_launchbox_metadata_zip_entries(zip_content: bytes) -> List[dict]:
     entries: List[dict] = []
 
-    def first_text(node: ET.Element, tags: List[str]) -> Optional[str]:
+    def first_text(node: Element, tags: List[str]) -> Optional[str]:
         for tag in tags:
             direct = node.find(tag)
             if direct is not None and direct.text:
@@ -852,6 +853,10 @@ class GameSystem(SQLModel, table=True):
     display_order: int = Field(default=0)
 
 
+class RemovedDefaultSystem(SQLModel, table=True):
+    system_id: str = Field(primary_key=True)
+
+
 class WishlistGame(SQLModel, table=True):
     """Server-side storage for game/music wish list items.
 
@@ -876,6 +881,8 @@ class WishlistGame(SQLModel, table=True):
     cooperative: Optional[str] = None
     artist: Optional[str] = None
     publisher: Optional[str] = None
+    format: Optional[str] = None
+    region: Optional[str] = None
     cover_image: Optional[str] = None
     spine_image: Optional[str] = None
     disc_image: Optional[str] = None
@@ -885,6 +892,28 @@ class WishlistGame(SQLModel, table=True):
     price_data_json: Optional[str] = None
     price_last_fetched_at: Optional[str] = None
     sort_order: int = Field(default=0)
+
+
+class WishlistGameChange(SQLModel):
+    wishlistId: str
+    base: Optional[dict] = Field(...)
+    item: Optional[dict] = Field(...)
+
+
+class WishlistTransferRecord(SQLModel, table=True):
+    wishlist_kind: str = Field(primary_key=True)
+    wishlist_id: str = Field(primary_key=True)
+
+
+class WishlistMediaTransfer(SQLModel):
+    wishlistId: str = Field(min_length=1)
+    wishlistKind: Literal["games", "music"]
+    item: MediaItem
+
+
+class WishlistConsoleTransfer(SQLModel):
+    wishlistId: str = Field(min_length=1)
+    item: dict
 
 
 class AdminLoginRequest(SQLModel):
@@ -1037,13 +1066,23 @@ def ensure_price_columns() -> None:
             connection.execute(text("ALTER TABLE mediaitem ADD COLUMN price_last_fetched_at VARCHAR"))
 
 
+def ensure_wishlist_game_metadata_columns() -> None:
+    with engine.begin() as connection:
+        columns = connection.execute(text("PRAGMA table_info(wishlistgame)")).fetchall()
+        column_names = {column[1] for column in columns}
+        if "format" not in column_names:
+            connection.execute(text("ALTER TABLE wishlistgame ADD COLUMN format VARCHAR"))
+        if "region" not in column_names:
+            connection.execute(text("ALTER TABLE wishlistgame ADD COLUMN region VARCHAR"))
+
+
 def ensure_system_case_type_column() -> None:
     with engine.begin() as connection:
         columns = connection.execute(text("PRAGMA table_info(gamesystem)")).fetchall()
         has_case_type = any(column[1] == "case_type" for column in columns)
         if not has_case_type:
             connection.execute(text("ALTER TABLE gamesystem ADD COLUMN case_type VARCHAR DEFAULT 'disc'"))
-            connection.execute(text("UPDATE gamesystem SET case_type = 'disc' WHERE case_type IS NULL OR case_type = ''"))
+            connection.execute(text("UPDATE gamesystem SET case_type = 'cartridge' WHERE system_id IN ('3ds', 'nds')"))
 
 
 def ensure_system_appearance_preset_column() -> None:
@@ -1052,6 +1091,10 @@ def ensure_system_appearance_preset_column() -> None:
         has_appearance_preset = any(column[1] == "appearance_preset" for column in columns)
         if not has_appearance_preset:
             connection.execute(text("ALTER TABLE gamesystem ADD COLUMN appearance_preset VARCHAR"))
+            connection.execute(text(
+                "UPDATE gamesystem SET appearance_preset = system_id "
+                "WHERE system_id IN ('3ds', 'nds', 'ps2', 'ps3', 'ps4', 'wii', 'xbox', 'xbox360')"
+            ))
 
 
 def ensure_system_is_cartridge_inferred_column() -> None:
@@ -1072,7 +1115,7 @@ def ensure_system_display_order_column() -> None:
             # Set display_order alphabetically by name for existing systems
             systems = connection.execute(text("SELECT id, name FROM gamesystem ORDER BY name ASC")).fetchall()
             for order, (system_id, _) in enumerate(systems):
-                connection.execute(text("UPDATE gamesystem SET display_order = ? WHERE id = ?"), {"order": order, "id": system_id})
+                connection.execute(text("UPDATE gamesystem SET display_order = :order WHERE id = :id"), {"order": order, "id": system_id})
 
 
 def normalize_game_title(title: str) -> str:
@@ -1311,9 +1354,11 @@ def normalize_release_date(value: Optional[str]) -> Optional[str]:
         return value
     if re.match(r"^\d{4}-\d{2}$", value):
         return f"{value}-01"
-    year_m = re.search(r"\b(19|20)\d{2}\b", value)
-    if year_m:
-        return f"{year_m.group(0)}-01-01"
+    if re.match(r"^\d{4}-\d{2}-\d{2}[Tt ]", value):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).date().isoformat()
+        except ValueError:
+            pass
     return parse_launchbox_date(value)
 
 
@@ -3515,29 +3560,34 @@ def normalize_system_id_slug(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", (value or "").strip().lower()).strip("-")
 
 
-def ensure_systems() -> None:
-    """Initialize default gaming systems if they don't exist."""
-    default_systems = [
-        {"system_id": "3ds", "name": "Nintendo 3DS", "short_name": "3DS", "logo": "3DS",
-         "logo_url": "https://upload.wikimedia.org/wikipedia/commons/8/89/Nintendo_3DS_logo.svg", "case_type": "cartridge", "appearance_preset": "3ds"},
-        {"system_id": "nds", "name": "Nintendo DS", "short_name": "NDS", "logo": "NDS",
-         "logo_url": "https://upload.wikimedia.org/wikipedia/commons/a/af/Nintendo_DS_Logo.svg", "case_type": "cartridge", "appearance_preset": "nds"},
-        {"system_id": "ps2", "name": "PlayStation 2", "short_name": "PS2", "logo": "PS2",
-         "logo_url": "https://upload.wikimedia.org/wikipedia/commons/7/76/PlayStation_2_logo.svg", "case_type": "disc", "appearance_preset": "ps2"},
-        {"system_id": "ps3", "name": "PlayStation 3", "short_name": "PS3", "logo": "PS3",
-         "logo_url": "https://upload.wikimedia.org/wikipedia/commons/d/dc/PlayStation_3_logo.svg", "case_type": "disc", "appearance_preset": "ps3"},
-        {"system_id": "ps4", "name": "PlayStation 4", "short_name": "PS4", "logo": "PS4",
-         "logo_url": "https://upload.wikimedia.org/wikipedia/commons/8/87/PlayStation_4_logo_and_wordmark.svg", "case_type": "disc", "appearance_preset": "ps4"},
-        {"system_id": "wii", "name": "Wii", "short_name": "Wii", "logo": "Wii",
-         "logo_url": "https://upload.wikimedia.org/wikipedia/commons/b/bc/Wii.svg", "case_type": "disc", "appearance_preset": "wii"},
-        {"system_id": "xbox", "name": "Xbox", "short_name": "XBX", "logo": "XBX",
-         "logo_url": "https://upload.wikimedia.org/wikipedia/commons/0/06/Xbox_wordmark.svg", "case_type": "disc", "appearance_preset": "xbox"},
-        {"system_id": "xbox360", "name": "Xbox 360", "short_name": "360", "logo": "360",
-         "logo_url": "https://upload.wikimedia.org/wikipedia/commons/1/1b/Xbox_360_logo.svg", "case_type": "disc", "appearance_preset": "xbox360"},
-    ]
+DEFAULT_SYSTEMS = [
+    {"system_id": "3ds", "name": "Nintendo 3DS", "short_name": "3DS", "logo": "3DS",
+     "logo_url": "https://upload.wikimedia.org/wikipedia/commons/8/89/Nintendo_3DS_logo.svg", "case_type": "cartridge", "appearance_preset": "3ds"},
+    {"system_id": "nds", "name": "Nintendo DS", "short_name": "NDS", "logo": "NDS",
+     "logo_url": "https://upload.wikimedia.org/wikipedia/commons/a/af/Nintendo_DS_Logo.svg", "case_type": "cartridge", "appearance_preset": "nds"},
+    {"system_id": "ps2", "name": "PlayStation 2", "short_name": "PS2", "logo": "PS2",
+     "logo_url": "https://upload.wikimedia.org/wikipedia/commons/7/76/PlayStation_2_logo.svg", "case_type": "disc", "appearance_preset": "ps2"},
+    {"system_id": "ps3", "name": "PlayStation 3", "short_name": "PS3", "logo": "PS3",
+     "logo_url": "https://upload.wikimedia.org/wikipedia/commons/d/dc/PlayStation_3_logo.svg", "case_type": "disc", "appearance_preset": "ps3"},
+    {"system_id": "ps4", "name": "PlayStation 4", "short_name": "PS4", "logo": "PS4",
+     "logo_url": "https://upload.wikimedia.org/wikipedia/commons/8/87/PlayStation_4_logo_and_wordmark.svg", "case_type": "disc", "appearance_preset": "ps4"},
+    {"system_id": "wii", "name": "Wii", "short_name": "Wii", "logo": "Wii",
+     "logo_url": "https://upload.wikimedia.org/wikipedia/commons/b/bc/Wii.svg", "case_type": "disc", "appearance_preset": "wii"},
+    {"system_id": "xbox", "name": "Xbox", "short_name": "XBX", "logo": "XBX",
+     "logo_url": "https://upload.wikimedia.org/wikipedia/commons/0/06/Xbox_wordmark.svg", "case_type": "disc", "appearance_preset": "xbox"},
+    {"system_id": "xbox360", "name": "Xbox 360", "short_name": "360", "logo": "360",
+     "logo_url": "https://upload.wikimedia.org/wikipedia/commons/1/1b/Xbox_360_logo.svg", "case_type": "disc", "appearance_preset": "xbox360"},
+]
+DEFAULT_SYSTEM_IDS = {system["system_id"] for system in DEFAULT_SYSTEMS}
 
+
+def ensure_systems() -> None:
+    """Initialize default gaming systems unless they were deliberately removed."""
     with Session(engine) as session:
-        for order, system_data in enumerate(default_systems):
+        removed_ids = set(session.exec(select(RemovedDefaultSystem.system_id)).all())
+        for order, system_data in enumerate(DEFAULT_SYSTEMS):
+            if system_data["system_id"] in removed_ids:
+                continue
             existing = session.exec(select(GameSystem).where(GameSystem.system_id == system_data["system_id"])).first()
             if not existing:
                 logo_image_data = None
@@ -3558,13 +3608,6 @@ def ensure_systems() -> None:
                     display_order=order,
                 )
                 session.add(system)
-            else:
-                existing.case_type = system_data["case_type"]
-                existing.appearance_preset = system_data["appearance_preset"]
-                existing.is_cartridge_inferred = False
-                if existing.display_order is None or existing.display_order == 0:
-                    existing.display_order = order
-                session.add(existing)
         session.commit()
 
 
@@ -3757,12 +3800,12 @@ def on_startup() -> None:
     ensure_spine_image_column()
     ensure_star_rating_columns()
     ensure_price_columns()
+    ensure_wishlist_game_metadata_columns()
     ensure_system_case_type_column()
     ensure_system_appearance_preset_column()
     ensure_system_is_cartridge_inferred_column()
     ensure_system_display_order_column()
     ensure_systems()
-    ensure_console_test_games()
     start_pricing_refresh_scheduler()
 
 @app.get("/api/media", response_model=List[MediaItem])
@@ -3833,11 +3876,44 @@ def admin_logout(authorization: Optional[str] = Header(default=None)) -> dict:
 def create_media_item(item: MediaItem, authorization: Optional[str] = Header(default=None)) -> MediaItem:
     require_admin(authorization)
     with Session(engine) as session:
+        if not item.price_data_json:
+            try:
+                fetch_and_store_price_data_for_item(item, force=True)
+            except Exception as exc:
+                logger.warning("Initial price fetch failed for new item '%s': %s", item.title, exc)
+        session.add(item)
+        session.commit()
+        session.refresh(item)
+        return item
+
+
+@app.post("/api/wishlist/transfers/media", response_model=MediaItem)
+def transfer_wishlist_media(
+    transfer: WishlistMediaTransfer, authorization: Optional[str] = Header(default=None)
+) -> MediaItem:
+    require_admin(authorization)
+    item = transfer.item
+    expected_category = "Games" if transfer.wishlistKind == "games" else "Music"
+    if not transfer.wishlistId.strip() or item.id is not None or item.category != expected_category:
+        raise HTTPException(status_code=422, detail="Invalid wish list transfer.")
+
+    record_key = (transfer.wishlistKind, transfer.wishlistId)
+    with Session(engine) as session:
+        if session.get(WishlistTransferRecord, record_key):
+            raise HTTPException(status_code=409, detail="This wish list entry was already transferred. Check the library.")
+
+    if not item.price_data_json:
         try:
             fetch_and_store_price_data_for_item(item, force=True)
         except Exception as exc:
             logger.warning("Initial price fetch failed for new item '%s': %s", item.title, exc)
+
+    with Session(engine) as session:
+        session.exec(text("BEGIN IMMEDIATE"))
+        if session.get(WishlistTransferRecord, record_key):
+            raise HTTPException(status_code=409, detail="This wish list entry was already transferred. Check the library.")
         session.add(item)
+        session.add(WishlistTransferRecord(wishlist_kind=transfer.wishlistKind, wishlist_id=transfer.wishlistId))
         session.commit()
         session.refresh(item)
         return item
@@ -4592,6 +4668,8 @@ def _wishlist_game_to_dict(wg: WishlistGame) -> dict:
         "cooperative": wg.cooperative,
         "artist": wg.artist,
         "publisher": wg.publisher,
+        "format": wg.format,
+        "region": wg.region,
         "cover_image": wg.cover_image,
         "spine_image": wg.spine_image,
         "disc_image": wg.disc_image,
@@ -4621,6 +4699,8 @@ def _dict_to_wishlist_game(data: dict, existing: Optional[WishlistGame] = None) 
     wg.cooperative = data.get("cooperative")
     wg.artist = data.get("artist")
     wg.publisher = data.get("publisher")
+    wg.format = data.get("format")
+    wg.region = data.get("region")
     wg.cover_image = data.get("cover_image")
     wg.spine_image = data.get("spine_image")
     wg.disc_image = data.get("disc_image")
@@ -4646,24 +4726,87 @@ def get_wishlist_games(category: Optional[str] = None) -> List[dict]:
         return [_wishlist_game_to_dict(wg) for wg in items]
 
 
+def _wishlist_game_comparable(item: Optional[dict]) -> Optional[tuple]:
+    if item is None:
+        return None
+    fields = (
+        "title", "category", "platform", "genre", "genres", "year_released",
+        "release_date", "rating", "players", "cooperative", "artist", "publisher", "format", "region",
+        "cover_image", "spine_image", "disc_image", "tags", "notes", "star_rating",
+        "price_data_json", "price_last_fetched_at",
+    )
+    values = {**item, "category": item.get("category") or "Games", "genre": item.get("genre") or ""}
+    return tuple(values.get(field) for field in fields)
+
+
+@app.post("/api/wishlist/games/changes/apply")
+def change_wishlist_game(
+    change: WishlistGameChange,
+    authorization: Optional[str] = Header(default=None),
+) -> dict:
+    """Apply one change only if its previous value still matches the server."""
+    require_admin(authorization)
+    wishlist_id = change.wishlistId.strip()
+    if not wishlist_id:
+        raise HTTPException(status_code=422, detail="A wish list ID is required.")
+    for item in (change.base, change.item):
+        if item is not None and item.get("wishlistId") != wishlist_id:
+            raise HTTPException(status_code=422, detail="Wish list item ID does not match the change.")
+    if change.item is not None and not str(change.item.get("title") or "").strip():
+        raise HTTPException(status_code=422, detail="A wish list title is required.")
+
+    with Session(engine) as session:
+        session.exec(text("BEGIN IMMEDIATE"))
+        existing = session.exec(
+            select(WishlistGame).where(WishlistGame.wishlist_id == wishlist_id)
+        ).first()
+        current = _wishlist_game_to_dict(existing) if existing else None
+        if _wishlist_game_comparable(current) == _wishlist_game_comparable(change.item):
+            return {"status": "applied", "item": current}
+        if _wishlist_game_comparable(current) != _wishlist_game_comparable(change.base):
+            raise HTTPException(status_code=409, detail={"message": "Wish list item changed.", "current": current})
+        if change.item is None:
+            if existing:
+                session.delete(existing)
+            session.commit()
+            return {"status": "applied", "item": None}
+
+        data = dict(change.item)
+        if existing:
+            data["sortOrder"] = existing.sort_order
+        updated = _dict_to_wishlist_game(data, existing)
+        session.add(updated)
+        session.commit()
+        session.refresh(updated)
+        return {"status": "applied", "item": _wishlist_game_to_dict(updated)}
+
+
 @app.put("/api/wishlist/games/sync")
 def sync_wishlist_games(
     payload: List[dict],
     authorization: Optional[str] = Header(default=None),
+    confirm_replacement: Optional[str] = Header(default=None, alias="X-Confirm-Wishlist-Replacement"),
 ) -> dict:
     """Bulk-sync the wish list: upsert every item by wishlist_id and remove
     any server rows whose wishlist_id is not present in the incoming list.
     """
     require_admin(authorization)
+    if confirm_replacement != "true":
+        raise HTTPException(status_code=428, detail="Explicit confirmation is required to replace the entire wish list.")
     incoming_ids: set[str] = set()
+    ordered_ids: list[str] = []
+    for order, data in enumerate(payload):
+        wishlist_id = str(data.get("wishlistId") or data.get("wishlist_id") or "").strip()
+        if not wishlist_id:
+            raise HTTPException(status_code=422, detail=f"Wish list item {order + 1} is missing an ID.")
+        if wishlist_id in incoming_ids:
+            raise HTTPException(status_code=422, detail=f"Duplicate wish list ID: {wishlist_id}")
+        incoming_ids.add(wishlist_id)
+        ordered_ids.append(wishlist_id)
 
     with Session(engine) as session:
-        for order, data in enumerate(payload):
-            wishlist_id = str(data.get("wishlistId") or data.get("wishlist_id") or "").strip()
-            if not wishlist_id:
-                continue
+        for order, (data, wishlist_id) in enumerate(zip(payload, ordered_ids)):
             data["sortOrder"] = order
-            incoming_ids.add(wishlist_id)
             existing = session.exec(
                 select(WishlistGame).where(WishlistGame.wishlist_id == wishlist_id)
             ).first()
@@ -4742,11 +4885,7 @@ def get_systems():
         ]
 
 
-@app.post("/api/systems")
-def create_system(system_data: dict, authorization: Optional[str] = Header(default=None)):
-    """Create a new gaming system with optional image URL or base64 data."""
-    require_admin(authorization)
-    
+def _system_creation_fields(system_data: dict) -> dict:
     raw_system_id = system_data.get("id", "").strip()
     system_id = normalize_system_id_slug(raw_system_id)
     name = system_data.get("name", "").strip()
@@ -4755,53 +4894,114 @@ def create_system(system_data: dict, authorization: Optional[str] = Header(defau
     logo_image_url = system_data.get("logoImageUrl", "").strip()
     case_type = (system_data.get("caseType") or "").strip().lower()
     appearance_preset = (system_data.get("appearancePreset") or "").strip().lower() or None
-    
     if not system_id or not name or not short_name:
         raise HTTPException(status_code=400, detail="Missing required fields: id, name, shortName")
-    
-    with Session(engine) as session:
-        existing = session.exec(select(GameSystem).where(GameSystem.system_id == system_id)).first()
-        if existing:
-            raise HTTPException(status_code=409, detail="System ID already exists")
+    return {
+        "system_id": system_id, "name": name, "short_name": short_name,
+        "logo": logo, "logo_image_url": logo_image_url, "case_type": case_type,
+        "appearance_preset": appearance_preset,
+    }
 
-        inferred_case_type, inferred_preset, inferred_flag = infer_system_appearance(system_id, name)
-        effective_case_type = case_type if case_type in {"disc", "cartridge", "hybrid"} else inferred_case_type
-        effective_preset = appearance_preset or inferred_preset
-        
-        logo_image_data = None
-        if logo_image_url.startswith("data:image"):
-            logo_image_data = logo_image_url
-        elif logo_image_url:
-            try:
-                logo_image_data = fetch_image_data_uri(logo_image_url)
-            except Exception:
-                pass
-        
-        system = GameSystem(
-            system_id=system_id,
-            name=name,
-            short_name=short_name,
-            logo=logo,
-            logo_image=logo_image_data,
-            case_type=effective_case_type,
-            appearance_preset=effective_preset,
-            is_cartridge_inferred=inferred_flag and not case_type,
-        )
-        session.add(system)
+
+def _build_new_system(fields: dict) -> GameSystem:
+    inferred_case_type, inferred_preset, inferred_flag = infer_system_appearance(fields["system_id"], fields["name"])
+    case_type = fields["case_type"]
+    logo_image_url = fields["logo_image_url"]
+    logo_image_data = None
+    if logo_image_url.startswith("data:image"):
+        logo_image_data = logo_image_url
+    elif logo_image_url:
+        try:
+            logo_image_data = fetch_image_data_uri(logo_image_url)
+        except requests.RequestException as exc:
+            logger.warning("Could not load logo for system '%s': %s", fields["name"], exc)
+    return GameSystem(
+        system_id=fields["system_id"],
+        name=fields["name"],
+        short_name=fields["short_name"],
+        logo=fields["logo"],
+        logo_image=logo_image_data,
+        case_type=case_type if case_type in {"disc", "cartridge", "hybrid"} else inferred_case_type,
+        appearance_preset=fields["appearance_preset"] or inferred_preset,
+        is_cartridge_inferred=inferred_flag and not case_type,
+    )
+
+
+def _validate_new_system(session: Session, system_id: str, name: str) -> None:
+    systems = session.exec(select(GameSystem)).all()
+    if any(system.system_id == system_id for system in systems):
+        raise HTTPException(status_code=409, detail="System ID already exists")
+    if any(system.name.casefold() == name.casefold() for system in systems):
+        raise HTTPException(status_code=409, detail="System name already exists")
+
+
+def _add_new_system(session: Session, system: GameSystem) -> None:
+    _validate_new_system(session, system.system_id, system.name)
+    session.add(system)
+    removed = session.get(RemovedDefaultSystem, system.system_id)
+    if removed:
+        session.delete(removed)
+
+
+def _created_system_response(system: GameSystem) -> dict:
+    return {
+        "id": system.system_id,
+        "name": system.name,
+        "shortName": system.short_name,
+        "logo": system.logo,
+        "logoImage": system.logo_image,
+        "caseType": system.case_type,
+        "appearancePreset": system.appearance_preset,
+        "isCartridgeInferred": system.is_cartridge_inferred,
+        "displayOrder": system.display_order,
+    }
+
+
+@app.post("/api/systems")
+def create_system(system_data: dict, authorization: Optional[str] = Header(default=None)):
+    """Create a new gaming system with optional image URL or base64 data."""
+    require_admin(authorization)
+    fields = _system_creation_fields(system_data)
+    with Session(engine) as session:
+        _validate_new_system(session, fields["system_id"], fields["name"])
+    system = _build_new_system(fields)
+    with Session(engine) as session:
+        session.exec(text("BEGIN IMMEDIATE"))
+        _add_new_system(session, system)
         session.commit()
         session.refresh(system)
-        
-        return {
-            "id": system.system_id,
-            "name": system.name,
-            "shortName": system.short_name,
-            "logo": system.logo,
-            "logoImage": system.logo_image,
-            "caseType": system.case_type,
-            "appearancePreset": system.appearance_preset,
-            "isCartridgeInferred": system.is_cartridge_inferred,
-            "displayOrder": system.display_order,
-        }
+        return _created_system_response(system)
+
+
+@app.post("/api/wishlist/transfers/console")
+def transfer_wishlist_console(
+    transfer: WishlistConsoleTransfer, authorization: Optional[str] = Header(default=None)
+) -> dict:
+    require_admin(authorization)
+    if not transfer.wishlistId.strip():
+        raise HTTPException(status_code=422, detail="A wish list ID is required.")
+    for key in ("id", "name", "shortName", "logo", "logoImageUrl", "caseType", "appearancePreset"):
+        value = transfer.item.get(key)
+        if value is not None and not isinstance(value, str):
+            raise HTTPException(status_code=422, detail=f"Invalid system field: {key}")
+        if value is None and key in ("id", "name", "shortName", "logo", "logoImageUrl") and key in transfer.item:
+            raise HTTPException(status_code=422, detail=f"Invalid system field: {key}")
+    fields = _system_creation_fields(transfer.item)
+    record_key = ("console", transfer.wishlistId)
+    with Session(engine) as session:
+        if session.get(WishlistTransferRecord, record_key):
+            raise HTTPException(status_code=409, detail="This wish list entry was already transferred. Check the library.")
+        _validate_new_system(session, fields["system_id"], fields["name"])
+    system = _build_new_system(fields)
+    with Session(engine) as session:
+        session.exec(text("BEGIN IMMEDIATE"))
+        if session.get(WishlistTransferRecord, record_key):
+            raise HTTPException(status_code=409, detail="This wish list entry was already transferred. Check the library.")
+        _add_new_system(session, system)
+        session.add(WishlistTransferRecord(wishlist_kind="console", wishlist_id=transfer.wishlistId))
+        session.commit()
+        session.refresh(system)
+        return _created_system_response(system)
 
 
 @app.post("/api/systems/logo-data")
@@ -4826,14 +5026,37 @@ def fetch_system_logo_stable(payload: SystemLogoDataRequest, authorization: Opti
 def update_system(system_id: str, system_data: dict, authorization: Optional[str] = Header(default=None)):
     """Update an existing gaming system."""
     require_admin(authorization)
-    
+
+    logo_image_url = system_data.get("logoImageUrl", "").strip()
+    update_logo_image = False
+    logo_image_data = None
+    if logo_image_url.startswith("data:image"):
+        logo_image_data = logo_image_url
+        update_logo_image = True
+    elif logo_image_url:
+        with Session(engine) as session:
+            if not session.exec(select(GameSystem).where(GameSystem.system_id == system_id)).first():
+                raise HTTPException(status_code=404, detail="System not found")
+        try:
+            logo_image_data = fetch_image_data_uri(logo_image_url)
+            update_logo_image = True
+        except requests.RequestException as exc:
+            logger.warning("Could not load logo for system '%s': %s", system_id, exc)
+
     with Session(engine) as session:
+        session.exec(text("BEGIN IMMEDIATE"))
         system = session.exec(select(GameSystem).where(GameSystem.system_id == system_id)).first()
         if not system:
             raise HTTPException(status_code=404, detail="System not found")
-        
+
+        old_name = system.name
         if "name" in system_data and system_data["name"].strip():
-            system.name = system_data["name"].strip()
+            new_name = system_data["name"].strip()
+            if new_name != old_name:
+                others = session.exec(select(GameSystem).where(GameSystem.id != system.id)).all()
+                if any(other.name.casefold() in {old_name.casefold(), new_name.casefold()} for other in others):
+                    raise HTTPException(status_code=409, detail="System names must be unique before renaming.")
+            system.name = new_name
         if "shortName" in system_data and system_data["shortName"].strip():
             system.short_name = system_data["shortName"].strip()
         if "logo" in system_data:
@@ -4849,16 +5072,8 @@ def update_system(system_id: str, system_data: dict, authorization: Optional[str
             requested_preset = (system_data.get("appearancePreset") or "").strip().lower()
             system.appearance_preset = requested_preset or None
         
-        # Handle logo image update (URL or base64)
-        if "logoImageUrl" in system_data:
-            logo_image_url = system_data["logoImageUrl"].strip()
-            if logo_image_url.startswith("data:image"):
-                system.logo_image = logo_image_url
-            elif logo_image_url:
-                try:
-                    system.logo_image = fetch_image_data_uri(logo_image_url)
-                except Exception:
-                    pass
+        if update_logo_image:
+            system.logo_image = logo_image_data
 
         if not system.case_type or not system.appearance_preset:
             inferred_case_type, inferred_preset, inferred_flag = infer_system_appearance(system.system_id, system.name)
@@ -4868,6 +5083,14 @@ def update_system(system_id: str, system_data: dict, authorization: Optional[str
                 system.appearance_preset = inferred_preset
             system.is_cartridge_inferred = bool(inferred_flag and system.case_type == "cartridge")
         
+        if system.name != old_name:
+            params = {"old_name": old_name, "new_name": system.name}
+            session.execute(text(
+                "UPDATE mediaitem SET platform = :new_name WHERE category = 'Games' AND platform = :old_name"
+            ), params)
+            session.execute(text(
+                "UPDATE wishlistgame SET platform = :new_name WHERE category = 'Games' AND platform = :old_name"
+            ), params)
         session.add(system)
         session.commit()
         session.refresh(system)
@@ -4911,7 +5134,9 @@ def delete_system(system_id: str, authorization: Optional[str] = Header(default=
         system = session.exec(select(GameSystem).where(GameSystem.system_id == system_id)).first()
         if not system:
             raise HTTPException(status_code=404, detail="System not found")
-        
+
+        if system_id in DEFAULT_SYSTEM_IDS and not session.get(RemovedDefaultSystem, system_id):
+            session.add(RemovedDefaultSystem(system_id=system_id))
         session.delete(system)
         session.commit()
         

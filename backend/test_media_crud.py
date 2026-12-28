@@ -1,9 +1,33 @@
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from unittest.mock import patch
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from sqlmodel import Session, create_engine, select
 
 import main
+
+
+def test_startup_preserves_collection_without_creating_sample_games(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'startup.db'}")
+    try:
+        with patch.object(main, "engine", engine), patch.object(
+            main, "fetch_image_data_uri", return_value=None
+        ), patch.object(main, "start_pricing_refresh_scheduler"):
+            main.on_startup()
+            with Session(engine) as session:
+                assert session.exec(select(main.MediaItem)).all() == []
+                session.add(main.MediaItem(title="Owned Game", category="Games", platform="PlayStation 2", genre="Action"))
+                session.commit()
+
+            main.on_startup()
+            with Session(engine) as session:
+                items = session.exec(select(main.MediaItem)).all()
+                assert [(item.title, item.platform) for item in items] == [("Owned Game", "PlayStation 2")]
+    finally:
+        engine.dispose()
 
 
 class MediaCrudTests(unittest.TestCase):
@@ -56,6 +80,98 @@ class MediaCrudTests(unittest.TestCase):
 
         missing_res = self.client.get(f"/api/media/{item_id}")
         self.assertEqual(missing_res.status_code, 404)
+
+    def test_create_preserves_supplied_pricing_and_fetches_when_missing(self):
+        price = '{"average":{"cib":{"value":39.5}}}'
+        payload = {
+            "title": "Pricing Transfer Test",
+            "category": "Games",
+            "platform": "PlayStation 2",
+            "genre": "Action",
+            "price_data_json": price,
+            "price_last_fetched_at": "2025-01-02T03:04:05Z",
+        }
+        with patch.object(main, "fetch_and_store_price_data_for_item", return_value=False) as fetch:
+            response = self.client.post("/api/media", json=payload, headers=self.headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["price_data_json"], price)
+            self.assertEqual(response.json()["price_last_fetched_at"], payload["price_last_fetched_at"])
+            fetch.assert_not_called()
+            self.client.delete(f"/api/media/{response.json()['id']}", headers=self.headers)
+
+            payload["price_data_json"] = None
+            response = self.client.post("/api/media", json=payload, headers=self.headers)
+            self.assertEqual(response.status_code, 200)
+            fetch.assert_called_once()
+            self.assertTrue(fetch.call_args.kwargs["force"])
+            self.client.delete(f"/api/media/{response.json()['id']}", headers=self.headers)
+
+    def test_wishlist_transfer_retries_do_not_create_duplicates(self):
+        key = str(uuid4())
+        payload = {
+            "wishlistId": key,
+            "wishlistKind": "music",
+            "item": {"title": "Transfer Retry Album", "category": "Music", "genre": "Rock", "price_data_json": "{}"},
+        }
+        first = self.client.post("/api/wishlist/transfers/media", json=payload, headers=self.headers)
+        self.assertEqual(first.status_code, 200)
+        item_id = first.json()["id"]
+        try:
+            payload["item"]["title"] = "Edited After Transfer"
+            second = self.client.post("/api/wishlist/transfers/media", json=payload, headers=self.headers)
+            self.assertEqual(second.status_code, 409)
+            self.assertEqual(len(self.client.get("/api/media", params={"search": "Transfer Retry Album"}).json()), 1)
+            self.assertEqual(self.client.delete(f"/api/media/{item_id}", headers=self.headers).status_code, 200)
+            self.assertEqual(self.client.post("/api/wishlist/transfers/media", json=payload, headers=self.headers).status_code, 409)
+        finally:
+            self.client.delete(f"/api/media/{item_id}", headers=self.headers)
+
+    def test_concurrent_wishlist_transfers_create_only_one_item(self):
+        key = str(uuid4())
+        payload = {
+            "wishlistId": key, "wishlistKind": "games",
+            "item": {"title": f"Concurrent Transfer {key}", "category": "Games", "genre": "Action", "price_data_json": "{}"},
+        }
+        barrier = Barrier(2)
+
+        def transfer():
+            barrier.wait(timeout=10)
+            return self.client.post("/api/wishlist/transfers/media", json=payload, headers=self.headers)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(lambda _: transfer(), range(2)))
+        self.assertEqual(sorted(response.status_code for response in responses), [200, 409])
+        items = self.client.get("/api/media", params={"search": key}).json()
+        self.assertEqual(len(items), 1)
+        self.client.delete(f"/api/media/{items[0]['id']}", headers=self.headers)
+
+    def test_wishlist_transfer_failure_rolls_back_item_and_marker(self):
+        key = str(uuid4())
+        payload = {
+            "wishlistId": key, "wishlistKind": "music",
+            "item": {"title": f"Rollback Transfer {key}", "category": "Music", "genre": "Rock", "price_data_json": "{}"},
+        }
+        with patch.object(main.Session, "commit", side_effect=RuntimeError("simulated failure")):
+            with self.assertRaisesRegex(RuntimeError, "simulated failure"):
+                self.client.post("/api/wishlist/transfers/media", json=payload, headers=self.headers)
+        self.assertEqual(self.client.get("/api/media", params={"search": key}).json(), [])
+        retry = self.client.post("/api/wishlist/transfers/media", json=payload, headers=self.headers)
+        self.assertEqual(retry.status_code, 200)
+        self.client.delete(f"/api/media/{retry.json()['id']}", headers=self.headers)
+
+    def test_wishlist_transfer_requires_matching_kind_and_admin(self):
+        payload = {
+            "wishlistId": str(uuid4()), "wishlistKind": "games",
+            "item": {"title": "Invalid Transfer", "category": "Music", "genre": "Rock"},
+        }
+        self.assertEqual(self.client.post("/api/wishlist/transfers/media", json=payload).status_code, 401)
+        self.assertEqual(self.client.post("/api/wishlist/transfers/media", json=payload, headers=self.headers).status_code, 422)
+        payload["wishlistKind"] = "music"
+        payload["item"]["id"] = 123
+        self.assertEqual(self.client.post("/api/wishlist/transfers/media", json=payload, headers=self.headers).status_code, 422)
+        payload["item"].pop("id")
+        payload["item"].pop("title")
+        self.assertEqual(self.client.post("/api/wishlist/transfers/media", json=payload, headers=self.headers).status_code, 422)
 
     def test_update_missing_item_returns_404(self):
         res = self.client.put(

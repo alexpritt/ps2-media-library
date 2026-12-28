@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build --outDir build",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
     "preview": "vite preview --port 4173",
     "test:e2e": "playwright test"
   },

@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from main import (
     choose_launchbox_candidate,
     normalize_launchbox_detail_url,
+    normalize_release_date,
     parse_launchbox_metadata_zip_entries,
     score_launchbox_candidate,
     section_images_from_titles,
@@ -99,31 +100,42 @@ class LaunchboxCandidateSelectionTests(unittest.TestCase):
             score_launchbox_candidate(unrelated, "Gran Turismo 4", "PlayStation 2"),
         )
 
-        def test_parse_launchbox_metadata_zip_entries_extracts_basic_fields(self):
-                xml_payload = """
-                <LaunchBox>
-                    <Game>
-                        <Title>Gran Turismo 4</Title>
-                        <Platform>PlayStation 2</Platform>
-                        <ReleaseDate>December 28, 2004</ReleaseDate>
-                        <Genre>Racing, Simulation</Genre>
-                        <Publisher>Sony Computer Entertainment</Publisher>
-                        <ESRB>T</ESRB>
-                    </Game>
-                </LaunchBox>
-                """.strip()
+    def test_parse_launchbox_metadata_zip_entries_extracts_basic_fields(self):
+        xml_payload = """
+        <LaunchBox>
+            <Game>
+                <Title>Gran Turismo 4</Title>
+                <Platform>PlayStation 2</Platform>
+                <ReleaseDate>December 28, 2004</ReleaseDate>
+                <Genre>Racing, Simulation</Genre>
+                <Publisher>Sony Computer Entertainment</Publisher>
+                <ESRB>T</ESRB>
+            </Game>
+        </LaunchBox>
+        """.strip()
 
-                buffer = io.BytesIO()
-                with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-                        archive.writestr("Games.xml", xml_payload)
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("Games.xml", xml_payload)
 
-                parsed = parse_launchbox_metadata_zip_entries(buffer.getvalue())
-                self.assertEqual(len(parsed), 1)
-                self.assertEqual(parsed[0]["title"], "Gran Turismo 4")
-                self.assertEqual(parsed[0]["platform"], "PlayStation 2")
-                self.assertEqual(parsed[0]["release_date"], "2004-12-28")
-                self.assertIn("Racing", parsed[0]["gameGenres"])
-                self.assertIn("Sony Computer Entertainment", parsed[0]["publishers"])
+        parsed = parse_launchbox_metadata_zip_entries(buffer.getvalue())
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["title"], "Gran Turismo 4")
+        self.assertEqual(parsed[0]["platform"], "PlayStation 2")
+        self.assertEqual(parsed[0]["release_date"], "2004-12-28")
+        self.assertIn("Racing", parsed[0]["gameGenres"])
+        self.assertIn("Sony Computer Entertainment", parsed[0]["publishers"])
+
+    def test_normalize_release_date_preserves_available_month_and_day(self):
+        for value, expected in (
+            ("Dec 28, 2004", "2004-12-28"),
+            ("2004/12/28", "2004-12-28"),
+            ("2004-12-28T00:00:00Z", "2004-12-28"),
+            ("2004-12", "2004-12-01"),
+            ("2004", "2004-01-01"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(normalize_release_date(value), expected)
 
 
 if __name__ == "__main__":

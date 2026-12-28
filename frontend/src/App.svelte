@@ -4,6 +4,8 @@
   import type { TransitionConfig } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import type { MediaItem, EditableSystem } from './types';
+  import { createLocalWishlistStore } from './localWishlist';
+  import type { LocalWishlistConflict, LocalWishlistDocument, LocalWishlistEntry } from './localWishlist';
 
   type Stage = 'boot' | 'console' | 'library' | 'details';
   type Category = 'Games' | 'Music';
@@ -17,6 +19,14 @@
     wishlistId: string;
     wishlistKind: 'games' | 'music';
   };
+
+  type WishlistGameChange = {
+    wishlistId: string;
+    base: WishlistMediaItem | null;
+    item: WishlistMediaItem | null;
+  };
+  type QueuedWishlistGameChange = { key: string; change: WishlistGameChange };
+  type WishlistGameConflict = QueuedWishlistGameChange & { current: WishlistMediaItem | null };
 
   type WishlistSystemItem = EditableSystem & {
     wishlistId: string;
@@ -91,6 +101,8 @@
     candidates?: Array<Record<string, any>>;
     resolving?: boolean;
     resolved?: boolean;
+    unconfirmed?: boolean;
+    uploadKind?: 'games' | 'music';
   };
 
   type DetailPriceData = {
@@ -251,7 +263,16 @@
   const BOOT_VIDEO_PRELOAD = shouldPreferMobileBootSource() ? 'metadata' : 'auto';
   const CONSOLE_WISHLIST_KEY = 'ps2-console-wishlist';
   const GAME_WISHLIST_KEY = 'ps2-game-wishlist';
+  const GAME_WISHLIST_CHANGE_PREFIX = 'ps2-game-wishlist-change-';
   const MUSIC_WISHLIST_KEY = 'ps2-music-wishlist';
+  const WISHLIST_KINDS: WishlistKind[] = ['console', 'games', 'music'];
+  const LOCAL_WISHLIST_KINDS: Array<'console' | 'music'> = ['console', 'music'];
+  const consoleWishlistStore = createLocalWishlistStore<WishlistSystemItem>(
+    CONSOLE_WISHLIST_KEY, (value) => validateWishlistItems<WishlistSystemItem>(value, 'console'),
+  );
+  const musicWishlistStore = createLocalWishlistStore<WishlistMediaItem>(
+    MUSIC_WISHLIST_KEY, (value) => validateWishlistItems<WishlistMediaItem>(value, 'music'),
+  );
   const DARK_MODE_KEY = 'ps2-dark-mode-enabled';
   const LOCAL_STAR_RATING_OVERRIDES_KEY = 'ps2-local-star-rating-overrides';
   const fetchToolEntries: Array<{ key: FetchToolKey; title: string; description: string }> = [
@@ -279,7 +300,28 @@
   let selectedWishlistConsole: WishlistSystemItem | null = null;
   let consoleWishlist: WishlistSystemItem[] = [];
   let gameWishlist: WishlistMediaItem[] = [];
+  let persistedGameWishlist: WishlistMediaItem[] = [];
+  let gameWishlistChangeSequence = 0;
+  let gameWishlistGeneration = 0;
+  let gameWishlistSyncing = false;
+  let gameWishlistSyncRequested = false;
+  let gameWishlistStorageError = '';
+  let gameWishlistUnsavedBases = new Map<string, WishlistMediaItem>();
+  let gameWishlistLoadError = '';
+  let gameWishlistSyncError = '';
+  let gameWishlistConflicts: WishlistGameConflict[] = [];
   let musicWishlist: WishlistMediaItem[] = [];
+  let unreadableWishlistStorage: Partial<Record<WishlistKind, string>> = {};
+  let localWishlistStorageErrors: Partial<Record<'console' | 'music', string>> = {};
+  let localWishlistReady: Record<'console' | 'music', boolean> = { console: false, music: false };
+  let localWishlistRevisions: Record<'console' | 'music', number> = { console: -1, music: -1 };
+  let consoleWishlistConflicts: LocalWishlistConflict<WishlistSystemItem>[] = [];
+  let musicWishlistConflicts: LocalWishlistConflict<WishlistMediaItem>[] = [];
+  let wishlistConsoleEditBase: WishlistSystemItem | null = null;
+  $: localWishlistConflicts = [
+    ...consoleWishlistConflicts.map((conflict) => ({ kind: 'console' as const, conflict })),
+    ...musicWishlistConflicts.map((conflict) => ({ kind: 'music' as const, conflict })),
+  ];
   let darkModeEnabled = false;
 
   let bootVideoRef: HTMLVideoElement | null = null;
@@ -332,8 +374,11 @@
   let page = 0;
   let itemsPerPage = 15;
   let viewportWidth = 0;
+  let allMediaLoadRequestId = 0;
+  let allMediaLoadState: 'loading' | 'ready' | 'error' = 'loading';
   let mediaLoadRequestId = 0;
   let libraryLoading = false;
+  let libraryLoadError = '';
 
   let adminToken = '';
   let adminOpen = false;
@@ -351,6 +396,7 @@
     appearancePreset: '',
   };
   let wishlistEditingId: string | null = null;
+  let wishlistCreating = false;
   let adminPublisherChoice = '';
   let adminGameGenreChoice = '';
   let adminMusicGenreChoice = '';
@@ -360,6 +406,8 @@
   let adminBusy = false;
   let adminError = '';
   let adminMessage = '';
+  let wishlistTransferError: { kind: WishlistKind; wishlistId: string; message: string } | null = null;
+  let completedWishlistTransfers = new Set<string>();
   let launchboxFetchBusy = false;
   let launchboxFetchError = '';
   let launchboxManualUrl = '';
@@ -400,11 +448,15 @@
   let bulkProgressPercent = 0;
   let bulkStatusText = '';
   let bulkErrorText = '';
+  let bulkResultsContext = '';
   let bulkAddWishlistBusy = false;
   let bulkAddWishlistResults: { title: string; status: 'success' | 'error'; message: string }[] = [];
   let bulkAddWishlistStatusText = '';
   let adminForm: AdminForm = emptyAdminForm();
   let editableSystems: EditableSystem[] = [];
+  let systemLoadState: 'loading' | 'ready' | 'error' = 'loading';
+  let systemLoadGeneration = 0;
+  let hasLoadedSystems = false;
   let editingSystemId: string | null = null;
   let editingSystemName = '';
   let editingSystemIcon = '';
@@ -460,6 +512,7 @@
   let detailRatingKey = '';
   let detailRatingDirty = false;
   let fetchToolsOpen = false;
+  let fetchToolsRunId = 0;
   let fetchToolsBusy = false;
   let fetchToolsCancelRequested = false;
   const createFetchToolState = (): FetchToolState => ({
@@ -509,7 +562,9 @@
   }
 
   $: isAdmin = adminToken.length > 0;
+  $: bulkSection = libraryAdminTab === 'wishlists' ? wishlistAdminSection : libraryAdminTab;
   $: availableConsoles = buildConsoleList(allMedia, editableSystems);
+  $: unmatchedGamePlatforms = findUnmatchedGamePlatforms(editableSystems, allMedia, gameWishlist);
   $: activeConsoleSource = libraryView === 'wishlist' ? consoleWishlist : availableConsoles;
   $: activeConsole = availableConsoles[0] ?? fallbackConsoles[0];
   $: activeWishlistConsole = activeConsoleSource[0] ?? null;
@@ -550,9 +605,12 @@
   }
   $: totalGameLibraryCount = allMedia.filter((item) => item.category === 'Games').length;
   $: totalConsoleWishlistCount = consoleWishlist.length;
-  $: consoleLibraryCountLabel = libraryView === 'wishlist'
+  $: consoleOverviewStatus = libraryView === 'wishlist' || allMediaLoadState === 'ready'
+    ? ''
+    : allMediaLoadState === 'loading' ? 'LOADING COLLECTION...' : 'COLLECTION UNAVAILABLE';
+  $: consoleLibraryCountLabel = consoleOverviewStatus || (libraryView === 'wishlist'
     ? `${totalConsoleWishlistCount} ${totalConsoleWishlistCount === 1 ? 'Console' : 'Consoles'} on Wish List`
-    : `${totalGameLibraryCount} ${totalGameLibraryCount === 1 ? 'Game' : 'Games'} in Library`;
+    : `${totalGameLibraryCount} ${totalGameLibraryCount === 1 ? 'Game' : 'Games'} in Library`);
   $: hoveredConsoleGameCount = hoveredConsole
     ? (libraryView === 'wishlist'
       ? gameWishlist.filter((item) => item.platform === hoveredConsole).length
@@ -562,11 +620,11 @@
         ? gameWishlist.filter((item) => item.platform === selectedConsole).length
         : allMedia.filter((item) => item.category === 'Games' && item.platform === selectedConsole).length)
       : null;
-  $: hoveredConsoleCountLabel = hoveredConsoleGameCount !== null
+  $: hoveredConsoleCountLabel = consoleOverviewStatus || (hoveredConsoleGameCount !== null
     ? libraryView === 'wishlist'
       ? `${hoveredConsoleGameCount} ${hoveredConsoleGameCount === 1 ? 'Item' : 'Items'} ON WISH LIST`
       : `${hoveredConsoleGameCount} ${hoveredConsoleGameCount === 1 ? 'Game' : 'Games'} IN LIBRARY`
-    : consoleLibraryCountLabel;
+    : consoleLibraryCountLabel);
   $: itemsPerPage = viewportWidth <= 420 ? 4 : viewportWidth <= 640 ? 6 : 15;
   $: consolePageItems = activeConsoleSource.slice(page * itemsPerPage, page * itemsPerPage + itemsPerPage);
   $: consoleTotalPages = Math.ceil(Math.max(1, activeConsoleSource.length) / itemsPerPage);
@@ -575,16 +633,20 @@
   $: libraryCountLabel = category === 'Music'
     ? `${media.length} ${media.length === 1 ? 'Album' : 'Albums'} ${libraryView === 'wishlist' ? 'on Wish List' : 'in Library'}`
     : `${media.length} ${media.length === 1 ? 'Game' : 'Games'} ${libraryView === 'wishlist' ? 'on' : 'in'} ${(selectedConsole ?? activeConsole.name)} ${libraryView === 'wishlist' ? 'Wish List' : 'Library'}`;
-  $: libraryCountCopy = category === 'Music'
-    ? libraryView === 'wishlist'
-      ? `${media.length} ${media.length === 1 ? 'ALBUM' : 'ALBUMS'} IN WISH LIST`
-      : `${media.length} ${media.length === 1 ? 'ALBUM' : 'ALBUMS'} IN LIBRARY`
-    : libraryView === 'wishlist'
-      ? `${media.length} ${media.length === 1 ? 'GAME' : 'GAMES'} IN WISH LIST`
-      : `${media.length} ${media.length === 1 ? 'GAME' : 'GAMES'} IN LIBRARY`;
-  $: consoleCountCopy = libraryView === 'wishlist'
+  $: libraryCountCopy = libraryLoading
+    ? 'LOADING LIBRARY...'
+    : libraryLoadError
+      ? 'LIBRARY UNAVAILABLE'
+      : category === 'Music'
+        ? libraryView === 'wishlist'
+          ? `${media.length} ${media.length === 1 ? 'ALBUM' : 'ALBUMS'} IN WISH LIST`
+          : `${media.length} ${media.length === 1 ? 'ALBUM' : 'ALBUMS'} IN LIBRARY`
+        : libraryView === 'wishlist'
+          ? `${media.length} ${media.length === 1 ? 'GAME' : 'GAMES'} IN WISH LIST`
+          : `${media.length} ${media.length === 1 ? 'GAME' : 'GAMES'} IN LIBRARY`;
+  $: consoleCountCopy = consoleOverviewStatus || (libraryView === 'wishlist'
     ? `${totalConsoleWishlistCount} ${totalConsoleWishlistCount === 1 ? 'CONSOLE' : 'CONSOLES'} ON WISH LIST`
-    : `${totalGameLibraryCount} ${totalGameLibraryCount === 1 ? 'GAME' : 'GAMES'} IN LIBRARY`;
+    : `${totalGameLibraryCount} ${totalGameLibraryCount === 1 ? 'GAME' : 'GAMES'} IN LIBRARY`);
   $: wishlistToggleContextLabel = stage === 'console'
     ? `CONSOLE ${libraryView === 'wishlist' ? 'WISH LIST' : 'LIBRARY'}`
     : `${(category ?? 'Games').toUpperCase()} ${libraryView === 'wishlist' ? 'WISH LIST' : 'LIBRARY'}`;
@@ -652,15 +714,17 @@
       ? sumCollectionCibOrStandard(musicWishlist, true)
       : wishlistLibraryGamesCostTotal
     : sumCollectionCibOrStandard(media, category === 'Music');
-  $: libraryCostLabel = category === 'Music'
-    ? `STANDARD TOTAL ${formatCurrencyCompact(libraryCostTotal)}`
-    : `CIB TOTAL ${formatCurrencyCompact(libraryCostTotal)}`;
+  $: libraryCostLabel = `${category === 'Music' ? 'STANDARD' : 'CIB'} TOTAL ${
+    libraryLoading ? 'LOADING' : libraryLoadError ? 'UNAVAILABLE' : formatCurrencyCompact(libraryCostTotal)
+  }`;
   $: consoleOwnedGamesCostTotal = libraryView === 'wishlist'
     ? wishlistConsoleGamesCostTotal
     : sumCollectionCibOrStandard(allMedia.filter((item) => item.category === 'Games'), false);
-  $: consoleOwnedGamesCostLabel = `CIB TOTAL ${formatCurrencyCompact(consoleOwnedGamesCostTotal)}`;
+  $: consoleOwnedGamesCostLabel = `CIB TOTAL ${allMediaLoadState !== 'ready'
+    ? allMediaLoadState === 'loading' ? 'LOADING' : 'UNAVAILABLE'
+    : formatCurrencyCompact(consoleOwnedGamesCostTotal)}`;
   $: libraryGridKey = `${libraryView}-${category ?? ''}-${selectedConsole ?? ''}-${librarySearch.trim().toLowerCase()}-${libraryPlayersFilter ?? 'all'}-${libraryStarFilter ?? 'all'}-${page}`;
-  $: showEmptyGamesState = category === 'Games' && !libraryLoading && filteredMedia.length === 0;
+  $: showEmptyGamesState = category === 'Games' && !libraryLoading && !libraryLoadError && filteredMedia.length === 0;
   $: selectedCategory = { category: category ?? 'Games', platform: selectedConsole ?? activeConsole.name };
   $: filteredMedia = (() => {
     const q = librarySearch.trim().toLowerCase();
@@ -847,20 +911,28 @@
   }
 
   async function confirmAction() {
-    if (!confirmItem && !confirmSystem) return;
-
     const item = confirmItem;
     const system = confirmSystem;
     const mode = confirmMode;
+
+    if (mode === 'delete-system') {
+      if (!system) {
+        console.error('Cannot delete a system without a selected system.');
+        return;
+      }
+      closeConfirm();
+      await removeSystem(system.id);
+      return;
+    }
+
+    if (!item) {
+      console.error('Cannot confirm an item action without a selected item.');
+      return;
+    }
     closeConfirm();
 
     if (mode === 'edit') {
       startEditItem(item);
-      return;
-    }
-
-    if (mode === 'delete-system' && system) {
-      await removeSystem(system.id);
       return;
     }
 
@@ -903,61 +975,361 @@
     return -Math.floor(Date.now() + Math.random() * 1_000_000);
   }
 
-  function loadWishlistItems<T>(storageKey: string, fallback: T[]): T[] {
-    const stored = localStorage.getItem(storageKey);
-    if (!stored) return fallback;
+  function validateWishlistItems<T>(parsed: unknown, kind: WishlistKind): T[] {
+    if (!Array.isArray(parsed)) throw new Error('Stored wish list is not an array.');
+    const ids = new Set<string>();
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object' || typeof item.wishlistId !== 'string'
+        || !item.wishlistId.trim() || ids.has(item.wishlistId)
+        || typeof (kind === 'console' ? item.name : item.title) !== 'string') {
+        throw new Error('Wish list contains an invalid entry or duplicate ID.');
+      }
+      ids.add(item.wishlistId);
+    }
+    return parsed as T[];
+  }
+
+  function wishlistStorageKey(kind: WishlistKind) {
+    return kind === 'console' ? CONSOLE_WISHLIST_KEY : kind === 'games' ? GAME_WISHLIST_KEY : MUSIC_WISHLIST_KEY;
+  }
+
+  function readWishlistStorage<T>(kind: WishlistKind): T[] {
+    if (unreadableWishlistStorage[kind]) throw new Error(unreadableWishlistStorage[kind]);
     try {
-      return JSON.parse(stored) as T[];
-    } catch {
-      return fallback;
+      const stored = localStorage.getItem(wishlistStorageKey(kind));
+      return stored === null ? [] : validateWishlistItems<T>(JSON.parse(stored), kind);
+    } catch (error) {
+      console.error(`Could not read the ${kind} wish list safely:`, error);
+      unreadableWishlistStorage = {
+        ...unreadableWishlistStorage,
+        [kind]: `The stored ${kind} wish list cannot be read safely and has not been overwritten. Back up browser site data, restore a valid list, and reload. Copy any unsaved edits before reloading.`,
+      };
+      throw new Error(unreadableWishlistStorage[kind]);
     }
   }
 
-  function persistConsoleWishlist() {
-    localStorage.setItem(CONSOLE_WISHLIST_KEY, JSON.stringify(consoleWishlist));
+  function assertWishlistStorageReadable(kind: WishlistKind) {
+    readWishlistStorage(kind);
   }
 
-  function persistGameWishlist() {
-    localStorage.setItem(GAME_WISHLIST_KEY, JSON.stringify(gameWishlist));
+  function applyConsoleWishlistDocument(document: LocalWishlistDocument<WishlistSystemItem>) {
+    if (document.revision < localWishlistRevisions.console) return;
+    localWishlistRevisions = { ...localWishlistRevisions, console: document.revision };
+    consoleWishlist = document.items;
+    consoleWishlistConflicts = document.conflicts;
+  }
+
+  function applyMusicWishlistDocument(document: LocalWishlistDocument<WishlistMediaItem>) {
+    if (document.revision < localWishlistRevisions.music) return;
+    localWishlistRevisions = { ...localWishlistRevisions, music: document.revision };
+    musicWishlist = document.items;
+    musicWishlistConflicts = document.conflicts;
+    if (libraryView === 'wishlist' && category === 'Music') media = [...musicWishlist];
+  }
+
+  async function runLocalWishlistOperation<T extends LocalWishlistEntry, R>(
+    kind: 'console' | 'music',
+    operation: () => Promise<{ document: LocalWishlistDocument<T>; result: R }>,
+    applyDocument: (document: LocalWishlistDocument<T>) => void,
+    initializing = false,
+  ): Promise<R> {
+    if (!initializing && !localWishlistReady[kind]) throw new Error('Wish list storage is not ready.');
+    try {
+      assertWishlistStorageReadable(kind);
+      const { document, result } = await operation();
+      applyDocument(document);
+      localWishlistReady = { ...localWishlistReady, [kind]: true };
+      const { [kind]: _cleared, ...remaining } = localWishlistStorageErrors;
+      localWishlistStorageErrors = remaining;
+      return result;
+    } catch (error) {
+      console.error(`Could not coordinate the ${kind} wish list:`, error);
+      localWishlistStorageErrors = {
+        ...localWishlistStorageErrors,
+        [kind]: `The ${kind} wish list could not be coordinated or saved. Keep this tab open and retry; cross-tab locking and browser storage must be available. Do not clear site data; back it up and copy drafts before restoring or reloading.`,
+      };
+      throw error;
+    }
+  }
+
+  async function refreshLocalWishlist(kind: 'console' | 'music') {
+    try {
+      if (kind === 'console') {
+        await runLocalWishlistOperation(kind, consoleWishlistStore.refresh, applyConsoleWishlistDocument, true);
+      } else {
+        await runLocalWishlistOperation(kind, musicWishlistStore.refresh, applyMusicWishlistDocument, true);
+      }
+    } catch {
+      // The operation has already exposed the storage error.
+    }
+  }
+
+  function changeConsoleWishlist(
+    base: WishlistSystemItem | null, proposed: WishlistSystemItem | null,
+    retainChanged = false, proceed?: () => boolean,
+  ) {
+    const wishlistId = proposed?.wishlistId ?? base?.wishlistId;
+    if (!wishlistId) throw new Error('A console wish-list ID is required.');
+    return runLocalWishlistOperation('console',
+      () => consoleWishlistStore.change({ wishlistId, base, proposed }, retainChanged, proceed),
+      applyConsoleWishlistDocument);
+  }
+
+  function changeMusicWishlist(
+    base: WishlistMediaItem | null, proposed: WishlistMediaItem | null,
+    retainChanged = false, proceed?: () => boolean,
+  ) {
+    const wishlistId = proposed?.wishlistId ?? base?.wishlistId;
+    if (!wishlistId) throw new Error('A music wish-list ID is required.');
+    return runLocalWishlistOperation('music',
+      () => musicWishlistStore.change({ wishlistId, base, proposed }, retainChanged, proceed),
+      applyMusicWishlistDocument);
+  }
+
+  async function resolveLocalWishlistConflict(kind: 'console' | 'music', id: string, keepProposed: boolean) {
+    try {
+      const result = kind === 'console'
+        ? await runLocalWishlistOperation(kind, () => consoleWishlistStore.resolve(id, keepProposed), applyConsoleWishlistDocument)
+        : await runLocalWishlistOperation(kind, () => musicWishlistStore.resolve(id, keepProposed), applyMusicWishlistDocument);
+      adminError = result === 'changed' ? 'The current entry changed again. Compare the updated versions before deciding.' : '';
+      adminMessage = result === 'resolved' ? 'Wish list conflict resolved.' : '';
+    } catch (error) {
+      console.error('Could not resolve local wish list conflict:', error);
+    }
+  }
+
+  function persistGameWishlist(baseOverrides: ReadonlyMap<string, WishlistMediaItem> = new Map()) {
+    assertWishlistStorageReadable('games');
+    const previous = new Map(persistedGameWishlist.map((item) => [item.wishlistId, item]));
+    const current = new Map(gameWishlist.map((item) => [item.wishlistId, item]));
+    for (const [id, base] of baseOverrides) {
+      if (!gameWishlistUnsavedBases.has(id)) gameWishlistUnsavedBases.set(id, base);
+    }
+    gameWishlistGeneration += 1;
+    try {
+      for (const id of new Set([...previous.keys(), ...current.keys()])) {
+        const base = gameWishlistUnsavedBases.get(id) ?? previous.get(id) ?? null;
+        const item = current.get(id) ?? null;
+        if (JSON.stringify(base) === JSON.stringify(item)) continue;
+        const key = `${GAME_WISHLIST_CHANGE_PREFIX}${Date.now()}-${String(gameWishlistChangeSequence++).padStart(8, '0')}-${Math.random().toString(36).slice(2)}`;
+        localStorage.setItem(key, JSON.stringify({ wishlistId: id, base, item } satisfies WishlistGameChange));
+      }
+      localStorage.setItem(GAME_WISHLIST_KEY, JSON.stringify(gameWishlist));
+    } catch (error) {
+      console.error('Could not save game wish list changes locally:', error);
+      gameWishlistStorageError = 'Recent game wish list changes could not be saved in browser storage. Keep this tab open and free storage before retrying.';
+      throw error;
+    }
+    persistedGameWishlist = gameWishlist.map((item) => ({ ...item }));
+    gameWishlistStorageError = '';
+    gameWishlistUnsavedBases = new Map();
     void syncGameWishlistToServer();
   }
 
-  function persistMusicWishlist() {
-    localStorage.setItem(MUSIC_WISHLIST_KEY, JSON.stringify(musicWishlist));
+  function retryGameWishlistStorage() {
+    try {
+      persistGameWishlist();
+      adminError = '';
+      adminMessage = 'Wish list changes saved locally.';
+    } catch (error) {
+      console.error('Could not retry saving game wish list changes:', error);
+    }
   }
 
   function loadWishlistsFromStorage() {
-    consoleWishlist = loadWishlistItems<WishlistSystemItem>(CONSOLE_WISHLIST_KEY, []);
-    gameWishlist = loadWishlistItems<WishlistMediaItem>(GAME_WISHLIST_KEY, []);
-    musicWishlist = loadWishlistItems<WishlistMediaItem>(MUSIC_WISHLIST_KEY, []);
+    for (const kind of WISHLIST_KINDS) {
+      try {
+        if (kind === 'console') consoleWishlist = readWishlistStorage<WishlistSystemItem>(kind);
+        else if (kind === 'games') gameWishlist = readWishlistStorage<WishlistMediaItem>(kind);
+        else musicWishlist = readWishlistStorage<WishlistMediaItem>(kind);
+      } catch (error) {
+        console.error(`Could not load the ${kind} wish list:`, error);
+      }
+    }
+    persistedGameWishlist = gameWishlist.map((item) => ({ ...item }));
+  }
+
+  function queuedGameWishlistChanges(): QueuedWishlistGameChange[] {
+    const changes: QueuedWishlistGameChange[] = [];
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const key = localStorage.key(index);
+      if (!key?.startsWith(GAME_WISHLIST_CHANGE_PREFIX)) continue;
+      const stored = localStorage.getItem(key);
+      if (!stored) throw new Error('A pending game wish list change is missing.');
+      const parsed: unknown = JSON.parse(stored);
+      if (!parsed || typeof parsed !== 'object' || !('wishlistId' in parsed)
+        || typeof parsed.wishlistId !== 'string' || !('base' in parsed) || !('item' in parsed)) {
+        throw new Error('A pending game wish list change is invalid.');
+      }
+      changes.push({ key, change: parsed as WishlistGameChange });
+    }
+    return changes.sort((a, b) => a.key.localeCompare(b.key));
+  }
+
+  function applyQueuedGameWishlistChanges(items: WishlistMediaItem[], changes: QueuedWishlistGameChange[]) {
+    let result = items;
+    for (const { change } of changes) {
+      result = result.filter((item) => item.wishlistId !== change.wishlistId);
+      if (change.item) result = [change.item, ...result];
+    }
+    return result;
   }
 
   async function loadGameWishlistFromServer(): Promise<void> {
+    if (gameWishlistStorageError || unreadableWishlistStorage.games) return;
+    const generation = gameWishlistGeneration;
     try {
       const res = await fetch(apiPath('/api/wishlist/games'));
-      if (!res.ok) return;
-      const serverItems: WishlistMediaItem[] = await res.json() as WishlistMediaItem[];
-      if (!Array.isArray(serverItems) || serverItems.length === 0) return;
-      // Merge: server items are authoritative; keep any local-only items not on server
+      if (!res.ok) throw new Error(`Wish list request failed (${res.status}).`);
+      const serverItems = validateWishlistItems<WishlistMediaItem>(await res.json(), 'games');
+      if (gameWishlistStorageError || unreadableWishlistStorage.games) return;
+      if (generation !== gameWishlistGeneration) {
+        void loadGameWishlistFromServer();
+        return;
+      }
       const serverIds = new Set(serverItems.map((i) => i.wishlistId));
       const localOnly = gameWishlist.filter((i) => !serverIds.has(i.wishlistId));
-      gameWishlist = [...serverItems, ...localOnly];
-      localStorage.setItem(GAME_WISHLIST_KEY, JSON.stringify(gameWishlist));
-    } catch {
-      // Network unavailable or API not yet deployed – silently keep localStorage state
+      const merged = applyQueuedGameWishlistChanges([...serverItems, ...localOnly], queuedGameWishlistChanges());
+      assertWishlistStorageReadable('games');
+      localStorage.setItem(GAME_WISHLIST_KEY, JSON.stringify(merged));
+      gameWishlist = merged;
+      persistedGameWishlist = gameWishlist.map((item) => ({ ...item }));
+      gameWishlistLoadError = '';
+    } catch (error) {
+      console.error('Could not load game wish list:', error);
+      gameWishlistLoadError = 'Could not load the server game wish list. Local items are preserved.';
     }
   }
 
   async function syncGameWishlistToServer(): Promise<void> {
-    if (!adminToken) return;
     try {
-      await fetch(apiPath('/api/wishlist/games/sync'), {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + adminToken },
-        body: JSON.stringify(gameWishlist),
-      });
+      assertWishlistStorageReadable('games');
     } catch {
-      // Fire-and-forget; failures are silently swallowed
+      return;
+    }
+    if (!adminToken) {
+      try {
+        if (queuedGameWishlistChanges().length) {
+          gameWishlistSyncError = 'Game wish list changes are saved in this browser. Log in to sync them.';
+        }
+      } catch (error) {
+        console.error('Could not read pending game wish list changes:', error);
+        gameWishlistSyncError = 'Could not read pending game wish list changes in this browser.';
+      }
+      return;
+    }
+    if (gameWishlistSyncing) {
+      gameWishlistSyncRequested = true;
+      return;
+    }
+    gameWishlistSyncing = true;
+    try {
+      do {
+        gameWishlistSyncRequested = false;
+        gameWishlistSyncError = '';
+        const blockedIds = new Set<string>();
+        const changes = queuedGameWishlistChanges();
+        for (const queued of changes) {
+          if (!adminToken || blockedIds.has(queued.change.wishlistId)) continue;
+          const serialized = JSON.stringify(queued.change);
+          if (localStorage.getItem(queued.key) !== serialized) continue;
+          const response = await fetch(apiPath('/api/wishlist/games/changes/apply'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + adminToken },
+            body: serialized,
+          });
+          if (localStorage.getItem(queued.key) !== serialized) continue;
+          if (response.status === 401) {
+            adminToken = '';
+            localStorage.removeItem('ps2-admin-token');
+            gameWishlistSyncError = 'Your admin session expired. Log in to sync the game wish list changes saved in this browser.';
+            return;
+          } else if (response.status === 409) {
+            const payload: unknown = await response.json();
+            if (!payload || typeof payload !== 'object' || !('detail' in payload)
+              || !payload.detail || typeof payload.detail !== 'object' || !('current' in payload.detail)) {
+              throw new Error('Invalid wish list conflict response.');
+            }
+            const current = payload.detail.current === null
+              ? null : validateWishlistItems<WishlistMediaItem>([payload.detail.current], 'games')[0];
+            if (current && current.wishlistId !== queued.change.wishlistId) {
+              throw new Error('Wish list conflict response has the wrong ID.');
+            }
+            if (localStorage.getItem(queued.key) !== serialized) continue;
+            blockedIds.add(queued.change.wishlistId);
+            gameWishlistConflicts = [
+              ...gameWishlistConflicts.filter((conflict) => conflict.key !== queued.key),
+              { ...queued, current },
+            ];
+          } else if (!response.ok) {
+            throw new Error(`Wish list sync failed (${response.status}).`);
+          } else {
+            const result = await response.json() as { status?: string; item?: { wishlistId?: string } | null };
+            if (result.status !== 'applied'
+              || (queued.change.item === null ? result.item !== null : result.item?.wishlistId !== queued.change.wishlistId)) {
+              throw new Error('Invalid wish list sync response.');
+            }
+            if (localStorage.getItem(queued.key) !== serialized) continue;
+            localStorage.removeItem(queued.key);
+            gameWishlistGeneration += 1;
+            gameWishlistConflicts = gameWishlistConflicts.filter((conflict) => conflict.key !== queued.key);
+          }
+        }
+      } while (gameWishlistSyncRequested);
+    } catch (error) {
+      console.error('Could not sync game wish list:', error);
+      gameWishlistSyncError = 'Game wish list changes are saved in this browser but could not be synced. Retry when connected and logged in.';
+    } finally {
+      gameWishlistSyncing = false;
+    }
+  }
+
+  function resolveGameWishlistConflict(conflict: WishlistGameConflict, keepMine: boolean) {
+    try {
+      assertWishlistStorageReadable('games');
+    } catch {
+      return;
+    }
+    const stored = localStorage.getItem(conflict.key);
+    if (!stored || stored !== JSON.stringify(conflict.change)) {
+      gameWishlistConflicts = gameWishlistConflicts.filter((entry) => entry.key !== conflict.key);
+      void syncGameWishlistToServer();
+      return;
+    }
+    if (keepMine) {
+      localStorage.setItem(conflict.key, JSON.stringify({ ...conflict.change, base: conflict.current }));
+    } else {
+      localStorage.removeItem(conflict.key);
+      const otherChanges = queuedGameWishlistChanges().filter(
+        ({ change }) => change.wishlistId === conflict.change.wishlistId
+      );
+      const withoutItem = gameWishlist.filter((item) => item.wishlistId !== conflict.change.wishlistId);
+      gameWishlist = applyQueuedGameWishlistChanges(
+        conflict.current ? [conflict.current, ...withoutItem] : withoutItem, otherChanges
+      );
+      localStorage.setItem(GAME_WISHLIST_KEY, JSON.stringify(gameWishlist));
+      persistedGameWishlist = gameWishlist.map((item) => ({ ...item }));
+      if (selectedWishlistItem?.wishlistId === conflict.change.wishlistId) {
+        selectedWishlistItem = gameWishlist.find((item) => item.wishlistId === conflict.change.wishlistId) ?? null;
+      }
+    }
+    gameWishlistGeneration += 1;
+    gameWishlistConflicts = gameWishlistConflicts.filter((entry) => entry.key !== conflict.key);
+    void syncGameWishlistToServer();
+  }
+
+  function handleGameWishlistStorage(event: StorageEvent) {
+    if (!event.key?.startsWith(GAME_WISHLIST_CHANGE_PREFIX)) return;
+    gameWishlistGeneration += 1;
+    gameWishlistConflicts = gameWishlistConflicts.filter((conflict) => localStorage.getItem(conflict.key) !== null);
+  }
+
+  function handleLocalWishlistStorage(event: StorageEvent) {
+    if (event.key === null || event.key === CONSOLE_WISHLIST_KEY || event.key === consoleWishlistStore.key) {
+      void refreshLocalWishlist('console');
+    }
+    if (event.key === null || event.key === MUSIC_WISHLIST_KEY || event.key === musicWishlistStore.key) {
+      void refreshLocalWishlist('music');
     }
   }
 
@@ -1009,30 +1381,36 @@
     }
   }
 
-  function updateWishlistItemStarRating(item: WishlistMediaItem, starRating: number | null) {
+  async function updateWishlistItemStarRating(item: WishlistMediaItem, starRating: number | null) {
     const updated = { ...item, star_rating: starRating };
     if (item.wishlistKind === 'games') {
       gameWishlist = gameWishlist.map((entry) => entry.wishlistId === item.wishlistId ? { ...entry, star_rating: starRating } : entry);
-      persistGameWishlist();
+      persistGameWishlist(new Map([[item.wishlistId, item]]));
     } else {
-      musicWishlist = musicWishlist.map((entry) => entry.wishlistId === item.wishlistId ? { ...entry, star_rating: starRating } : entry);
-      persistMusicWishlist();
+      const result = await changeMusicWishlist(item, updated);
+      if (result === 'conflict') return false;
     }
-    selectedWishlistItem = updated;
-    selectedItem = updated;
+    if (selectedWishlistItem === item) {
+      selectedWishlistItem = updated;
+      selectedItem = updated;
+    }
+    return true;
   }
 
-  function updateWishlistMediaItem(item: WishlistMediaItem) {
+  async function updateWishlistMediaItem(base: WishlistMediaItem, item: WishlistMediaItem) {
     if (item.wishlistKind === 'games') {
       gameWishlist = gameWishlist.map((entry) => entry.wishlistId === item.wishlistId ? item : entry);
-      persistGameWishlist();
+      persistGameWishlist(new Map([[item.wishlistId, base]]));
+      media = media.map((entry) => isWishlistMediaItem(entry) && entry.wishlistId === item.wishlistId ? item : entry);
     } else {
-      musicWishlist = musicWishlist.map((entry) => entry.wishlistId === item.wishlistId ? item : entry);
-      persistMusicWishlist();
+      const result = await changeMusicWishlist(base, item);
+      if (result === 'conflict') return false;
     }
-    media = media.map((entry) => isWishlistMediaItem(entry) && entry.wishlistId === item.wishlistId ? item : entry);
-    selectedWishlistItem = item;
-    selectedItem = item;
+    if (selectedWishlistItem === base) {
+      selectedWishlistItem = item;
+      selectedItem = item;
+    }
+    return true;
   }
 
   function setDetailStarRating(n: number) {
@@ -1047,16 +1425,17 @@
   function resetWishlistSystemForm() {
     wishlistEditingId = null;
     wishlistSystemForm = emptyWishlistSystemForm();
+    wishlistConsoleEditBase = null;
   }
 
   function isWishlistMediaItem(item: MediaItem | null): item is WishlistMediaItem {
     return Boolean(item && 'wishlistId' in item && (item as WishlistMediaItem).wishlistKind);
   }
 
-  function wishlistIconLabel() {
-    if (stage === 'console') return libraryView === 'wishlist' ? 'Show Console Library' : 'Show Console Wish List';
-    if (category === 'Music') return libraryView === 'wishlist' ? 'Show Music Library' : 'Show Music Wish List';
-    return libraryView === 'wishlist' ? 'Show Game Library' : 'Show Game Wish List';
+  function wishlistIconLabel(currentStage: Stage, view: LibraryView, currentCategory: Category | null) {
+    if (currentStage === 'console') return view === 'wishlist' ? 'Show Console Library' : 'Show Console Wish List';
+    if (currentCategory === 'Music') return view === 'wishlist' ? 'Show Music Library' : 'Show Music Wish List';
+    return view === 'wishlist' ? 'Show Game Library' : 'Show Game Wish List';
   }
 
   function toggleDarkMode() {
@@ -1100,24 +1479,33 @@
     return musicWishlist;
   }
 
-  function removeWishlistItemById(kind: WishlistKind, wishlistId: string) {
+  async function removeWishlistItemById(
+    kind: WishlistKind, wishlistId: string, baseItem?: WishlistSystemItem | WishlistMediaItem, retainChanged = false,
+  ) {
     if (kind === 'console') {
-      consoleWishlist = consoleWishlist.filter((item) => item.wishlistId !== wishlistId);
-      persistConsoleWishlist();
+      const base = baseItem?.wishlistKind === 'console'
+        ? baseItem : consoleWishlist.find((item) => item.wishlistId === wishlistId);
+      if (!base) return 'applied';
+      const result = await changeConsoleWishlist(base, null, retainChanged);
+      if (result !== 'applied') return result;
       if (selectedWishlistConsole?.wishlistId === wishlistId) selectedWishlistConsole = null;
-      return;
+      return result;
     }
     if (kind === 'games') {
       gameWishlist = gameWishlist.filter((item) => item.wishlistId !== wishlistId);
-      persistGameWishlist();
+      persistGameWishlist(baseItem?.wishlistKind === 'games' ? new Map([[wishlistId, baseItem]]) : undefined);
     } else {
-      musicWishlist = musicWishlist.filter((item) => item.wishlistId !== wishlistId);
-      persistMusicWishlist();
+      const base = baseItem?.wishlistKind === 'music'
+        ? baseItem : musicWishlist.find((item) => item.wishlistId === wishlistId);
+      if (!base) return 'applied';
+      const result = await changeMusicWishlist(base, null, retainChanged);
+      if (result !== 'applied') return result;
     }
     if (selectedWishlistItem?.wishlistId === wishlistId) {
       selectedWishlistItem = null;
       selectedItem = null;
     }
+    return 'applied';
   }
 
   function populateAdminFormFromWishlistItem(item: WishlistMediaItem) {
@@ -1165,6 +1553,7 @@
     libraryAdminTab = 'wishlists';
     wishlistAdminSection = item.wishlistKind;
     wishlistEditingId = item.wishlistId;
+    wishlistCreating = false;
     populateAdminFormFromWishlistItem(item);
   }
 
@@ -1174,6 +1563,8 @@
     libraryAdminTab = 'wishlists';
     wishlistAdminSection = 'console';
     wishlistEditingId = item.wishlistId;
+    wishlistCreating = false;
+    wishlistConsoleEditBase = item;
     wishlistSystemForm = {
       id: item.id,
       name: item.name,
@@ -1185,58 +1576,103 @@
     };
   }
 
-  function createWishlistMediaPayload(kind: 'games' | 'music'): WishlistMediaItem {
+  function createMediaFormPayload(kind: 'games' | 'music', existing: MediaItem | null): Omit<MediaItem, 'id' | 'price_data_json' | 'price_last_fetched_at'> {
     const isGames = kind === 'games';
     const releaseDate = adminForm.release_date ? adminForm.release_date.trim() : '';
-    const releaseYear = releaseDate ? Number(releaseDate.slice(0, 4)) : (adminForm.year_released ? Number(adminForm.year_released) : null);
+    const originalReleaseInput = existing
+      ? normalizeDateForInput(existing.release_date) || (existing.year_released ? `${existing.year_released}-01-01` : '')
+      : '';
+    const preserveRelease = existing !== null && releaseDate === originalReleaseInput;
+    const releaseYear = preserveRelease
+      ? existing.year_released
+      : releaseDate ? Number(releaseDate.slice(0, 4)) : (adminForm.year_released ? Number(adminForm.year_released) : null);
     const gameGenres = isGames ? normalizeSelectionValues(adminForm.gameGenres) : [];
     const publishers = isGames ? normalizeSelectionValues(adminForm.publishers) : [];
+    const preserveGenres = isGames && existing !== null
+      && JSON.stringify(gameGenres) === JSON.stringify(normalizeSelectionValues(splitDelimitedValues(existing.genres ?? existing.genre)));
+    const preservePublishers = isGames && existing !== null
+      && JSON.stringify(publishers) === JSON.stringify(normalizeSelectionValues(splitDelimitedValues(existing.publisher)));
     return {
-      id: adminForm.id ?? createWishlistMediaId(),
-      wishlistId: wishlistEditingId ?? createWishlistId(kind),
-      wishlistKind: kind,
-      title: (isGames ? normalizeGameTitle(adminForm.title) : adminForm.title).trim(),
+      title: existing && adminForm.title === existing.title
+        ? existing.title : (isGames ? normalizeGameTitle(adminForm.title) : adminForm.title).trim(),
       category: isGames ? 'Games' : 'Music',
-      platform: isGames ? adminForm.platform.trim() || null : null,
-      genre: isGames ? (gameGenres[0] ?? '') : adminForm.musicGenre.trim(),
-      genres: isGames ? combineSelectionValues(gameGenres) : null,
+      platform: isGames ? adminForm.platform.trim() || null : existing?.platform ?? null,
+      genre: isGames ? (preserveGenres ? existing.genre : gameGenres[0] ?? '') : adminForm.musicGenre.trim(),
+      genres: isGames ? (preserveGenres ? existing.genres : combineSelectionValues(gameGenres)) : existing?.genres ?? null,
       year_released: releaseYear,
-      release_date: releaseDate || null,
-      rating: isGames ? normalizeGameRating(adminForm.rating) : null,
-      players: isGames && adminForm.players ? Number(adminForm.players) : null,
-      cooperative: isGames ? adminForm.cooperative : null,
-      artist: isGames ? null : adminForm.artist.trim() || null,
-      publisher: isGames ? combineSelectionValues(publishers) : null,
-      format: null,
-      region: null,
+      release_date: preserveRelease ? existing.release_date : releaseDate || null,
+      rating: isGames
+        ? existing && adminForm.rating === normalizeGameRating(existing.rating) ? existing.rating : normalizeGameRating(adminForm.rating)
+        : existing?.rating ?? null,
+      players: isGames
+        ? existing && adminForm.players === (existing.players ? String(existing.players) : '')
+          ? existing.players : adminForm.players ? Number(adminForm.players) : null
+        : existing?.players ?? null,
+      cooperative: isGames
+        ? existing && adminForm.cooperative === (existing.cooperative ?? 'No') ? existing.cooperative : adminForm.cooperative
+        : existing?.cooperative ?? null,
+      artist: isGames ? existing?.artist ?? null
+        : existing && adminForm.artist === (existing.artist ?? '') ? existing.artist : adminForm.artist.trim() || null,
+      publisher: isGames ? (preservePublishers ? existing.publisher : combineSelectionValues(publishers)) : existing?.publisher ?? null,
+      format: existing?.format ?? null,
+      region: existing?.region ?? null,
       cover_image: adminForm.cover_image ?? null,
       spine_image: adminForm.spine_image ?? null,
       disc_image: adminForm.disc_image ?? null,
-      tags: null,
-      notes: adminForm.notes.trim() || null,
+      tags: existing?.tags ?? null,
+      notes: existing && adminForm.notes === (existing.notes ?? '') ? existing.notes : adminForm.notes.trim() || null,
       star_rating: adminForm.starRating,
     };
   }
 
-  function saveWishlistMediaItem(kind: 'games' | 'music') {
-    const isEditingExisting = Boolean(wishlistEditingId);
+  function createWishlistMediaPayload(kind: 'games' | 'music'): WishlistMediaItem {
+    const existing = !wishlistCreating && isWishlistMediaItem(adminContextItem)
+      && adminContextItem.wishlistId === wishlistEditingId && adminContextItem.wishlistKind === kind
+      ? adminContextItem : null;
+    return {
+      ...createMediaFormPayload(kind, existing),
+      id: adminForm.id ?? createWishlistMediaId(),
+      wishlistId: wishlistCreating ? createWishlistId(kind) : wishlistEditingId ?? createWishlistId(kind),
+      wishlistKind: kind,
+      price_data_json: existing?.price_data_json ?? null,
+      price_last_fetched_at: existing?.price_last_fetched_at ?? null,
+    };
+  }
+
+  async function saveWishlistMediaItem(kind: 'games' | 'music') {
+    const isEditingExisting = Boolean(wishlistEditingId) && !wishlistCreating;
     const nextItem = createWishlistMediaPayload(kind);
+    let conflict = false;
     if (kind === 'games') {
       gameWishlist = [nextItem, ...gameWishlist.filter((item) => item.wishlistId !== nextItem.wishlistId)];
-      persistGameWishlist();
+      const base = isWishlistMediaItem(adminContextItem) && adminContextItem.wishlistId === nextItem.wishlistId
+        ? new Map([[nextItem.wishlistId, adminContextItem]])
+        : new Map<string, WishlistMediaItem>();
+      try {
+        persistGameWishlist(base);
+      } catch (error) {
+        if (gameWishlistStorageError || unreadableWishlistStorage.games) {
+          wishlistEditingId = nextItem.wishlistId;
+          wishlistCreating = false;
+          adminContextItem = nextItem;
+        }
+        throw error;
+      }
     } else {
-      musicWishlist = [nextItem, ...musicWishlist.filter((item) => item.wishlistId !== nextItem.wishlistId)];
-      persistMusicWishlist();
+      const base = !wishlistCreating && isWishlistMediaItem(adminContextItem)
+        && adminContextItem.wishlistId === nextItem.wishlistId ? adminContextItem : null;
+      if (isEditingExisting && !base) throw new Error('The original wish-list entry is unavailable.');
+      conflict = await changeMusicWishlist(base, nextItem) === 'conflict';
     }
     wishlistEditingId = null;
-    adminMessage = isEditingExisting ? 'Wish list item updated.' : 'Wish list item added.';
+    adminMessage = conflict ? 'Change saved for conflict review.' : isEditingExisting ? 'Wish list item updated.' : 'Wish list item added.';
     resetAdminForm(kind === 'music' ? 'Music' : 'Games');
     if (libraryView === 'wishlist') {
       void loadMedia(category, selectedConsole);
     }
   }
 
-  function saveWishlistConsoleItem() {
+  async function saveWishlistConsoleItem() {
     const name = wishlistSystemForm.name.trim();
     if (!name) {
       adminError = 'System name is required.';
@@ -1244,7 +1680,7 @@
     }
     const nextItem: WishlistSystemItem = {
       id: wishlistSystemForm.id ?? name.toLowerCase().replace(/\s+/g, '-'),
-      wishlistId: wishlistEditingId ?? createWishlistId('console'),
+      wishlistId: wishlistCreating ? createWishlistId('console') : wishlistEditingId ?? createWishlistId('console'),
       wishlistKind: 'console',
       name,
       shortName: (wishlistSystemForm.shortName.trim() || name.slice(0, 3)).toUpperCase(),
@@ -1253,18 +1689,29 @@
       caseType: wishlistSystemForm.caseType || undefined,
       appearancePreset: wishlistSystemForm.appearancePreset.trim() || null,
     };
-    consoleWishlist = [nextItem, ...consoleWishlist.filter((item) => item.wishlistId !== nextItem.wishlistId)];
-    persistConsoleWishlist();
+    const base = wishlistCreating ? null : wishlistConsoleEditBase;
+    if (!wishlistCreating && !base) throw new Error('The original wish-list entry is unavailable.');
+    const result = await changeConsoleWishlist(base, nextItem);
     wishlistEditingId = null;
     resetWishlistSystemForm();
-    adminMessage = 'Console wish list item saved.';
+    adminMessage = result === 'conflict' ? 'Change saved for conflict review.' : 'Console wish list item saved.';
   }
 
   async function saveWishlistItem() {
+    if (adminBusy) return;
     adminError = '';
     adminMessage = '';
-    if (wishlistAdminSection === 'console') {
-      saveWishlistConsoleItem();
+    const section = wishlistAdminSection;
+    if (section === 'console') {
+      adminBusy = true;
+      try {
+        await saveWishlistConsoleItem();
+      } catch (error) {
+        console.error('Could not save console wish list item:', error);
+        adminError = unreadableWishlistStorage.console || localWishlistStorageErrors.console || 'Could not save the console wish list item.';
+      } finally {
+        adminBusy = false;
+      }
       return;
     }
     const isGames = wishlistAdminSection === 'games';
@@ -1284,233 +1731,405 @@
       adminError = 'Select a genre for the album.';
       return;
     }
-    saveWishlistMediaItem(isGames ? 'games' : 'music');
+    adminBusy = true;
+    try {
+      await saveWishlistMediaItem(isGames ? 'games' : 'music');
+    } catch (error) {
+      const message = isGames
+        ? unreadableWishlistStorage.games || gameWishlistStorageError
+        : unreadableWishlistStorage.music || localWishlistStorageErrors.music;
+      console.error('Could not save wish list item:', error);
+      adminError = message || 'Could not save the wish list item.';
+    } finally {
+      adminBusy = false;
+    }
+  }
+
+  function wishlistMediaLibraryPayload(item: WishlistMediaItem): Omit<MediaItem, 'id'> {
+    return {
+      title: item.title,
+      category: item.category,
+      platform: item.platform,
+      genre: item.genre,
+      genres: item.genres,
+      release_date: item.release_date,
+      year_released: item.year_released,
+      rating: item.rating,
+      players: item.players,
+      cooperative: item.cooperative,
+      artist: item.artist,
+      publisher: item.publisher,
+      format: item.format,
+      region: item.region,
+      cover_image: item.cover_image,
+      spine_image: item.spine_image,
+      disc_image: item.disc_image,
+      tags: item.tags,
+      notes: item.notes,
+      star_rating: item.star_rating,
+      price_data_json: item.price_data_json,
+      price_last_fetched_at: item.price_last_fetched_at,
+    };
+  }
+
+  function wishlistConsoleLibraryPayload(item: WishlistSystemItem) {
+    return {
+      id: item.id,
+      name: item.name,
+      shortName: item.shortName,
+      logo: item.logo,
+      logoImageUrl: item.logoImage ?? '',
+      caseType: item.caseType ?? undefined,
+      appearancePreset: item.appearancePreset ?? undefined,
+    };
+  }
+
+  function wishlistTransferTargetChanged(kind: WishlistKind, item: WishlistSystemItem | WishlistMediaItem) {
+    const items = currentWishlistCollection(kind);
+    if (JSON.stringify(items.find((entry) => entry.wishlistId === item.wishlistId)) !== JSON.stringify(item)) return true;
+    return kind === 'games' && gameWishlistUnsavedBases.has(item.wishlistId);
+  }
+
+  function wishlistStorageIssue(kind: WishlistKind) {
+    try {
+      assertWishlistStorageReadable(kind);
+    } catch {
+      return unreadableWishlistStorage[kind] || 'Could not read wish list storage.';
+    }
+    if (kind === 'games') return gameWishlistStorageError;
+    return localWishlistStorageErrors[kind] || (!localWishlistReady[kind] ? 'Wish list storage is not ready.' : '');
+  }
+
+  async function confirmWishlistMediaTransfer(response: Response) {
+    const result: unknown = await response.json();
+    if (!result || typeof result !== 'object' || !('id' in result)
+      || typeof result.id !== 'number' || !Number.isSafeInteger(result.id)) {
+      throw new Error('Invalid wish list transfer response.');
+    }
+  }
+
+  async function confirmWishlistConsoleTransfer(response: Response) {
+    const result: unknown = await response.json();
+    if (!result || typeof result !== 'object' || !('id' in result)
+      || typeof result.id !== 'string' || !result.id.trim()) {
+      throw new Error('Invalid console transfer response.');
+    }
   }
 
   async function addWishlistMediaToLibrary(item: WishlistMediaItem) {
+    const transferKey = `${item.wishlistKind}:${item.wishlistId}`;
+    if (adminBusy || bulkAddWishlistBusy || completedWishlistTransfers.has(transferKey)) return;
     if (!adminToken) {
-      adminError = 'Login required.';
+      wishlistTransferError = { kind: item.wishlistKind, wishlistId: item.wishlistId, message: 'Login required.' };
+      return;
+    }
+    const storageIssue = wishlistStorageIssue(item.wishlistKind);
+    if (storageIssue) {
+      wishlistTransferError = { kind: item.wishlistKind, wishlistId: item.wishlistId, message: storageIssue };
       return;
     }
 
     adminBusy = true;
+    wishlistTransferError = null;
     adminError = '';
     adminMessage = '';
     try {
-      const response = await fetch(apiPath('/api/media'), {
+      const response = await fetch(apiPath('/api/wishlist/transfers/media'), {
         method: 'POST',
         headers: mediaHeaders(),
-        body: JSON.stringify({
-          title: item.title,
-          category: item.category,
-          platform: item.category === 'Games' ? item.platform : null,
-          genre: item.genre,
-          genres: item.genres,
-          release_date: item.release_date,
-          year_released: item.year_released,
-          rating: item.category === 'Games' ? normalizeGameRating(item.rating) : null,
-          players: item.players,
-          cooperative: item.cooperative,
-          artist: item.artist,
-          publisher: item.publisher,
-          format: item.format,
-          region: item.region,
-          cover_image: item.cover_image,
-          spine_image: item.spine_image,
-          disc_image: item.disc_image,
-          tags: item.tags,
-          notes: item.notes,
-        }),
+        body: JSON.stringify({ wishlistId: item.wishlistId, wishlistKind: item.wishlistKind, item: wishlistMediaLibraryPayload(item) }),
       });
       if (response.status === 401) {
         adminToken = '';
         localStorage.removeItem('ps2-admin-token');
-        adminError = 'Session expired. Log in again.';
+        wishlistTransferError = { kind: item.wishlistKind, wishlistId: item.wishlistId, message: 'Session expired. Log in again.' };
         return;
       }
       if (!response.ok) {
-        adminError = 'Could not add wish list item to the library.';
+        wishlistTransferError = {
+          kind: item.wishlistKind,
+          wishlistId: item.wishlistId,
+          message: response.status === 409
+            ? 'This wish list entry was already transferred. Check the library before removing or retrying.'
+            : response.status === 404
+              ? 'The transfer endpoint is unavailable. Check the library and update the server before retrying.'
+              : response.status >= 500
+                ? 'Could not confirm the transfer. Check the library before retrying.'
+                : 'Could not add wish list item to the library.',
+        };
         return;
       }
-      removeWishlistItemById(item.wishlistKind, item.wishlistId);
-      selectedWishlistItem = null;
-      selectedItem = null;
+      await confirmWishlistMediaTransfer(response);
+      completedWishlistTransfers = new Set([...completedWishlistTransfers, transferKey]);
+      if (item.wishlistKind === 'games' && wishlistTransferTargetChanged(item.wishlistKind, item)) {
+        wishlistTransferError = {
+          kind: item.wishlistKind,
+          wishlistId: item.wishlistId,
+          message: 'Added to the library, but the wish list changed during the transfer. Review it and the library before retrying.',
+        };
+        await Promise.all([loadAllMedia(), loadMedia(category, selectedConsole)]);
+        return;
+      }
+      const removal = await removeWishlistItemById(item.wishlistKind, item.wishlistId, item, true);
+      if (removal !== 'applied') {
+        wishlistTransferError = {
+          kind: item.wishlistKind, wishlistId: item.wishlistId,
+          message: 'Added to the library, but the wish list changed during the transfer. Review it and the library before retrying.',
+        };
+        await Promise.all([loadAllMedia(), loadMedia(category, selectedConsole)]);
+        return;
+      }
       adminMessage = `${item.category === 'Music' ? 'Album' : 'Game'} added to the library.`;
       await Promise.all([loadAllMedia(), loadMedia(category, selectedConsole)]);
-    } catch {
-      adminError = 'Could not add wish list item to the library.';
+    } catch (error) {
+      console.error('Wish list transfer failed:', error);
+      wishlistTransferError = {
+        kind: item.wishlistKind,
+        wishlistId: item.wishlistId,
+        message: completedWishlistTransfers.has(transferKey)
+          ? 'Added to the library, but the wish list could not be updated. Check the library before retrying.'
+          : 'Could not confirm the transfer. Check the library before retrying.',
+      };
     } finally {
       adminBusy = false;
     }
   }
 
   async function addWishlistConsoleToLibrary(item: WishlistSystemItem) {
+    const transferKey = `console:${item.wishlistId}`;
+    if (adminBusy || bulkAddWishlistBusy || completedWishlistTransfers.has(transferKey)) return;
     if (!adminToken) {
-      adminError = 'Login required.';
+      wishlistTransferError = { kind: 'console', wishlistId: item.wishlistId, message: 'Login required.' };
+      return;
+    }
+    const storageIssue = wishlistStorageIssue('console');
+    if (storageIssue) {
+      wishlistTransferError = { kind: 'console', wishlistId: item.wishlistId, message: storageIssue };
       return;
     }
 
     adminBusy = true;
+    wishlistTransferError = null;
     adminError = '';
     adminMessage = '';
     try {
-      const response = await fetch(apiPath('/api/systems'), {
+      const response = await fetch(apiPath('/api/wishlist/transfers/console'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
-        body: JSON.stringify({
-          id: item.id,
-          name: item.name,
-          shortName: item.shortName,
-          logo: item.logo,
-          logoImageUrl: item.logoImage ?? '',
-          caseType: item.caseType ?? undefined,
-        }),
+        body: JSON.stringify({ wishlistId: item.wishlistId, item: wishlistConsoleLibraryPayload(item) }),
       });
       if (response.status === 401) {
         adminToken = '';
         localStorage.removeItem('ps2-admin-token');
-        adminError = 'Session expired. Log in again.';
+        wishlistTransferError = { kind: 'console', wishlistId: item.wishlistId, message: 'Session expired. Log in again.' };
         return;
       }
       if (!response.ok) {
-        adminError = 'Could not add console to the library.';
+        wishlistTransferError = {
+          kind: 'console',
+          wishlistId: item.wishlistId,
+          message: response.status === 409
+            ? 'This entry may already be transferred or its system name or ID already exists. Check the library before retrying.'
+            : response.status === 404
+              ? 'The transfer endpoint is unavailable. Check the library and update the server before retrying.'
+              : response.status >= 500
+                ? 'Could not confirm the transfer. Check the library before retrying.'
+                : 'Could not add console to the library.',
+        };
         return;
       }
-      removeWishlistItemById('console', item.wishlistId);
-      selectedWishlistConsole = null;
+      await confirmWishlistConsoleTransfer(response);
+      completedWishlistTransfers = new Set([...completedWishlistTransfers, transferKey]);
+      const removal = await removeWishlistItemById('console', item.wishlistId, item, true);
+      if (removal !== 'applied') {
+        wishlistTransferError = {
+          kind: 'console',
+          wishlistId: item.wishlistId,
+          message: 'Added to the library, but the wish list changed during the transfer. Review it and the library before retrying.',
+        };
+        await loadSystemsFromAPI();
+        return;
+      }
       adminMessage = 'Console added to the library.';
       await loadSystemsFromAPI();
-    } catch {
-      adminError = 'Could not add console to the library.';
+    } catch (error) {
+      console.error('Wish list console transfer failed:', error);
+      wishlistTransferError = {
+        kind: 'console',
+        wishlistId: item.wishlistId,
+        message: completedWishlistTransfers.has(transferKey)
+          ? 'Added to the library, but the wish list could not be updated. Check the library before retrying.'
+          : 'Could not confirm the transfer. Check the library before retrying.',
+      };
     } finally {
       adminBusy = false;
     }
   }
 
   async function bulkAddWishlistToLibrary() {
+    if (bulkAddWishlistBusy || adminBusy) return;
     if (!adminToken) {
       adminError = 'Login required.';
       return;
     }
 
     const section = wishlistAdminSection;
-    const itemsToAdd = section === 'console'
+    const storageIssue = wishlistStorageIssue(section);
+    if (storageIssue) {
+      adminError = storageIssue;
+      bulkAddWishlistStatusText = 'Transfer blocked until the wish list storage issue is resolved.';
+      return;
+    }
+    const currentItems = section === 'console'
       ? consoleWishlist
       : section === 'games'
         ? gameWishlist
         : musicWishlist;
-
-    if (!itemsToAdd.length) {
-      adminMessage = `No ${section} wish list items to add.`;
-      return;
-    }
-
-    bulkAddWishlistBusy = true;
+    const itemsToAdd = currentItems
+      .filter((item) => !completedWishlistTransfers.has(`${section}:${item.wishlistId}`))
+      .map((item) => ({ ...item }));
+    const skippedCount = currentItems.length - itemsToAdd.length;
     bulkAddWishlistResults = [];
     bulkAddWishlistStatusText = '';
     adminError = '';
     adminMessage = '';
 
+    if (!itemsToAdd.length) {
+      if (skippedCount) {
+        bulkAddWishlistStatusText = `${skippedCount} ${skippedCount === 1 ? 'item was' : 'items were'} already added in this tab; review the library before retrying.`;
+      } else {
+        adminMessage = `No ${section} wish list items to add.`;
+      }
+      return;
+    }
+
+    bulkAddWishlistBusy = true;
+
     let successCount = 0;
     let errorCount = 0;
+    let unknownCount = 0;
+    const addedWishlistIds = new Set<string>();
     const results: { title: string; status: 'success' | 'error'; message: string }[] = [];
+    const expiredMessage = () => {
+      const message = successCount > 0
+        ? `Session expired after ${successCount} ${successCount === 1 ? 'item was' : 'items were'} added. They remain on the wish list; review them before retrying.`
+        : 'Session expired. Log in again.';
+      return message + (unknownCount ? ' Some transfer results could not be confirmed; check the library before retrying.' : '');
+    };
 
     try {
       for (const item of itemsToAdd) {
         try {
           if (section === 'console') {
             const consoleItem = item as WishlistSystemItem;
-            const response = await fetch(apiPath('/api/systems'), {
+            const response = await fetch(apiPath('/api/wishlist/transfers/console'), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
-              body: JSON.stringify({
-                id: consoleItem.id,
-                name: consoleItem.name,
-                shortName: consoleItem.shortName,
-                logo: consoleItem.logo,
-                logoImageUrl: consoleItem.logoImage ?? '',
-                caseType: consoleItem.caseType ?? undefined,
-              }),
+              body: JSON.stringify({ wishlistId: consoleItem.wishlistId, item: wishlistConsoleLibraryPayload(consoleItem) }),
             });
             if (response.status === 401) {
               adminToken = '';
               localStorage.removeItem('ps2-admin-token');
-              adminError = 'Session expired. Log in again.';
+              adminError = expiredMessage();
               return;
             }
             if (response.ok) {
+              await confirmWishlistConsoleTransfer(response);
               successCount += 1;
+              addedWishlistIds.add(consoleItem.wishlistId);
+              completedWishlistTransfers = new Set([...completedWishlistTransfers, `${section}:${consoleItem.wishlistId}`]);
               results.push({ title: consoleItem.name, status: 'success', message: `Added console: ${consoleItem.name}` });
+            } else if (response.status >= 500) {
+              unknownCount += 1;
+              results.push({ title: consoleItem.name, status: 'error', message: `Result unconfirmed (HTTP ${response.status}); check the library before retrying.` });
+            } else if (response.status === 409) {
+              errorCount += 1;
+              results.push({ title: consoleItem.name, status: 'error', message: 'Already transferred or system name or ID exists; check the library before retrying.' });
+            } else if (response.status === 404) {
+              errorCount += 1;
+              results.push({ title: consoleItem.name, status: 'error', message: 'Transfer endpoint unavailable; check the library and update the server before retrying.' });
             } else {
               errorCount += 1;
               results.push({ title: consoleItem.name, status: 'error', message: 'Failed to add console' });
             }
           } else {
             const mediaItem = item as WishlistMediaItem;
-            const response = await fetch(apiPath('/api/media'), {
+            const response = await fetch(apiPath('/api/wishlist/transfers/media'), {
               method: 'POST',
               headers: mediaHeaders(),
-              body: JSON.stringify({
-                title: mediaItem.title,
-                category: mediaItem.category,
-                platform: mediaItem.category === 'Games' ? mediaItem.platform : null,
-                genre: mediaItem.genre,
-                genres: mediaItem.genres,
-                release_date: mediaItem.release_date,
-                year_released: mediaItem.year_released,
-                rating: mediaItem.category === 'Games' ? normalizeGameRating(mediaItem.rating) : null,
-                players: mediaItem.players,
-                cooperative: mediaItem.cooperative,
-                artist: mediaItem.artist,
-                publisher: mediaItem.publisher,
-                format: mediaItem.format,
-                region: mediaItem.region,
-                cover_image: mediaItem.cover_image,
-                spine_image: mediaItem.spine_image,
-                disc_image: mediaItem.disc_image,
-                tags: mediaItem.tags,
-                notes: mediaItem.notes,
-              }),
+              body: JSON.stringify({ wishlistId: mediaItem.wishlistId, wishlistKind: mediaItem.wishlistKind, item: wishlistMediaLibraryPayload(mediaItem) }),
             });
             if (response.status === 401) {
               adminToken = '';
               localStorage.removeItem('ps2-admin-token');
-              adminError = 'Session expired. Log in again.';
+              adminError = expiredMessage();
               return;
             }
             if (response.ok) {
+              await confirmWishlistMediaTransfer(response);
               successCount += 1;
+              addedWishlistIds.add(mediaItem.wishlistId);
+              completedWishlistTransfers = new Set([...completedWishlistTransfers, `${section}:${mediaItem.wishlistId}`]);
               results.push({ title: mediaItem.title, status: 'success', message: `Added ${mediaItem.category === 'Music' ? 'album' : 'game'}: ${mediaItem.title}` });
+            } else if (response.status >= 500) {
+              unknownCount += 1;
+              results.push({ title: mediaItem.title, status: 'error', message: `Result unconfirmed (HTTP ${response.status}); check the library before retrying.` });
+            } else if (response.status === 409) {
+              errorCount += 1;
+              results.push({ title: mediaItem.title, status: 'error', message: 'Already transferred; check the library before removing or retrying.' });
+            } else if (response.status === 404) {
+              errorCount += 1;
+              results.push({ title: mediaItem.title, status: 'error', message: 'Transfer endpoint unavailable; check the library and update the server before retrying.' });
             } else {
               errorCount += 1;
               results.push({ title: mediaItem.title, status: 'error', message: 'Failed to add item' });
             }
           }
-        } catch {
-          errorCount += 1;
-          results.push({ title: (item as any).name ?? (item as any).title ?? 'Unknown', status: 'error', message: 'Network error' });
+        } catch (error) {
+          console.error('Could not confirm wish list transfer:', error);
+          unknownCount += 1;
+          results.push({ title: 'name' in item ? item.name : item.title, status: 'error', message: 'Result unconfirmed; check the library before retrying.' });
         }
         bulkAddWishlistResults = [...results];
         bulkAddWishlistStatusText = `Processing ${results.length}/${itemsToAdd.length}...`;
       }
 
+      let changedCount = 0;
       if (successCount > 0) {
-        // Remove all successfully added items from wishlist
-        if (section === 'console') {
-          consoleWishlist = consoleWishlist.filter(c =>
-            !results.find(r => r.status === 'success' && r.title === c.name)
-          );
-          persistConsoleWishlist();
-        } else if (section === 'games') {
-          gameWishlist = gameWishlist.filter(g =>
-            !results.find(r => r.status === 'success' && r.title === g.title)
-          );
-          persistGameWishlist();
+        const transferred = new Map(itemsToAdd.filter((item) => addedWishlistIds.has(item.wishlistId))
+          .map((item) => [item.wishlistId, item] as const));
+        const removedIds = new Set<string>();
+        const keepItem = (item: WishlistSystemItem | WishlistMediaItem) => {
+          const original = transferred.get(item.wishlistId);
+          if (!original) return true;
+          if (wishlistTransferTargetChanged(section, original)) {
+            changedCount += 1;
+            return true;
+          }
+          removedIds.add(item.wishlistId);
+          return false;
+        };
+        if (section === 'games') {
+          gameWishlist = gameWishlist.filter(keepItem);
+          if (removedIds.size) {
+            const bases = new Map(
+              (itemsToAdd as WishlistMediaItem[]).filter((item) => removedIds.has(item.wishlistId))
+                .map((item) => [item.wishlistId, item] as const)
+            );
+            persistGameWishlist(bases);
+          }
         } else {
-          musicWishlist = musicWishlist.filter(m =>
-            !results.find(r => r.status === 'success' && r.title === m.title)
-          );
-          persistMusicWishlist();
+          for (const original of transferred.values()) {
+            let result;
+            if (section === 'console' && original.wishlistKind === 'console') {
+              result = await changeConsoleWishlist(original, null, true);
+            } else if (section === 'music' && original.wishlistKind === 'music') {
+              result = await changeMusicWishlist(original, null, true);
+            } else {
+              throw new Error('Wish-list transfer kind does not match the entry.');
+            }
+            if (result !== 'applied') changedCount += 1;
+          }
         }
       }
 
@@ -1518,18 +2137,36 @@
       if (errorCount > 0) {
         adminError = `${errorCount} item${errorCount === 1 ? '' : 's'} failed to add.`;
       }
-      bulkAddWishlistStatusText = `Complete: ${successCount} succeeded, ${errorCount} failed.`;
+      bulkAddWishlistStatusText = `Complete: ${successCount} succeeded, ${errorCount} failed.`
+        + (unknownCount ? ` ${unknownCount} transfer ${unknownCount === 1 ? 'result is' : 'results are'} unconfirmed; check the library before retrying.` : '')
+        + (changedCount ? ` ${changedCount} ${changedCount === 1 ? 'item remains' : 'items remain'} on the wish list because of changes; review the library before retrying.` : '')
+        + (skippedCount ? ` ${skippedCount} already added in this tab; review the library before retrying.` : '');
       await Promise.all([loadAllMedia(), loadMedia(category, selectedConsole)]);
-    } catch {
-      adminError = 'Bulk add failed.';
-      bulkAddWishlistStatusText = 'Bulk add failed.';
+    } catch (error) {
+      console.error('Could not finish wish list transfer:', error);
+      bulkAddWishlistStatusText = successCount > 0
+        ? `${successCount} ${successCount === 1 ? 'item was' : 'items were'} added, but the wish list could not be updated. Check the library before retrying.`
+        : 'Bulk transfer stopped. Check the library before retrying.';
+      adminError = bulkAddWishlistStatusText;
     } finally {
       bulkAddWishlistBusy = false;
     }
   }
 
-  function deleteWishlistSelection(kind: WishlistKind, wishlistId: string) {
-    removeWishlistItemById(kind, wishlistId);
+  async function deleteWishlistSelection(kind: WishlistKind, wishlistId: string, baseItem?: WishlistSystemItem | WishlistMediaItem) {
+    try {
+      const result = await removeWishlistItemById(kind, wishlistId, baseItem);
+      if (result !== 'applied') {
+        adminMessage = 'Deletion saved for conflict review.';
+        return;
+      }
+    } catch (error) {
+      console.error('Could not save wish list deletion:', error);
+      adminError = unreadableWishlistStorage[kind]
+        || (kind === 'games' ? gameWishlistStorageError : localWishlistStorageErrors[kind])
+        || 'Could not save the wish list deletion.';
+      return;
+    }
     if (libraryView === 'wishlist' && stage === 'library') {
       void loadMedia(category, selectedConsole);
     }
@@ -1821,6 +2458,67 @@
     };
   }
 
+  const modalFocusStack: HTMLElement[] = [];
+
+  function modalFocus(node: HTMLElement) {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusable = () => [...node.querySelectorAll<HTMLElement>(
+      'button, a[href], input, select, textarea, summary, [contenteditable="true"], [tabindex]',
+    )].filter((element) => element.tabIndex >= 0
+      && !element.matches(':disabled') && element.getClientRects().length > 0);
+    const isTop = () => modalFocusStack[modalFocusStack.length - 1] === node;
+    const focusInitial = () => {
+      const initial = node.querySelector<HTMLElement>('#admin-password')
+        ?? node.querySelector<HTMLElement>('.popup-close');
+      (initial ?? focusable()[0] ?? node).focus();
+    };
+
+    modalFocusStack.push(node);
+    const focusTimer = window.setTimeout(() => {
+      if (node.isConnected && isTop() && !node.contains(document.activeElement)) focusInitial();
+    }, 0);
+
+    function handleTab(event: KeyboardEvent) {
+      if (event.key !== 'Tab' || !isTop()) return;
+      const controls = focusable();
+      if (!controls.length) {
+        event.preventDefault();
+        node.focus();
+        return;
+      }
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      if (!node.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+
+    const observer = new MutationObserver(() => {
+      if (isTop() && node.isConnected && document.activeElement === document.body) focusInitial();
+    });
+    observer.observe(node, { childList: true, subtree: true });
+    document.addEventListener('keydown', handleTab);
+    return {
+      destroy() {
+        window.clearTimeout(focusTimer);
+        observer.disconnect();
+        document.removeEventListener('keydown', handleTab);
+        const index = modalFocusStack.indexOf(node);
+        if (index !== -1) modalFocusStack.splice(index, 1);
+        if (previous?.isConnected && (node.contains(document.activeElement) || document.activeElement === document.body)) {
+          previous.focus();
+        }
+      },
+    };
+  }
+
   function buildConsoleList(_mediaItems: MediaItem[], systems: EditableSystem[]) {
     // Sort by displayOrder (or alphabetically if displayOrder is missing)
     const sorted = [...systems].sort((a, b) => {
@@ -1838,6 +2536,21 @@
       caseType: system.caseType,
       appearancePreset: system.appearancePreset,
     }));
+  }
+
+  function findUnmatchedGamePlatforms(systems: EditableSystem[], owned: MediaItem[], wanted: WishlistMediaItem[]) {
+    const names = new Set(systems.map((system) => system.name));
+    const unmatched = new Map<string | null, { platform: string | null; owned: number; wanted: number }>();
+    for (const [items, kind] of [[owned, 'owned'], [wanted, 'wanted']] as const) {
+      for (const item of items) {
+        if (item.category !== 'Games' || (item.platform !== null && names.has(item.platform))) continue;
+        const platform = item.platform ?? null;
+        const entry = unmatched.get(platform) ?? { platform, owned: 0, wanted: 0 };
+        entry[kind] += 1;
+        unmatched.set(platform, entry);
+      }
+    }
+    return [...unmatched.values()].sort((a, b) => (a.platform ?? '').localeCompare(b.platform ?? ''));
   }
 
   function pagedItems() {
@@ -2294,6 +3007,8 @@
   }
 
   function closeFetchToolsPopup() {
+    fetchToolsRunId += 1;
+    fetchToolsCancelRequested = true;
     fetchToolsOpen = false;
     fetchToolsBusy = false;
     resetAllFetchToolStates();
@@ -2370,8 +3085,16 @@
     return next;
   }
 
+  function wishlistFetchTargetChanged(kind: 'games' | 'music', item: WishlistMediaItem): boolean {
+    const items = kind === 'games' ? gameWishlist : musicWishlist;
+    const storedItems = readWishlistStorage(kind);
+    return JSON.stringify(items) !== JSON.stringify(storedItems)
+      || JSON.stringify(items.find((entry) => entry.wishlistId === item.wishlistId)) !== JSON.stringify(item);
+  }
+
   async function runFetchTool(key: FetchToolKey, includePopulated: boolean) {
     if (!isAdmin || fetchToolsBusy) return;
+    const runId = ++fetchToolsRunId;
 
     type ToolSpec = {
       key: FetchToolKey;
@@ -2388,7 +3111,6 @@
         category: 'Games',
         mode: 'art',
         label: 'game art',
-        endpointPrefix: '/api/fetch-tools/game/',
         isEmpty: isEmptyGameArt,
         isEmptyWishlist: isEmptyGameArt,
       },
@@ -2483,7 +3205,7 @@
     let errors = 0;
 
     for (const item of libraryTargets) {
-      if (fetchToolsCancelRequested || !fetchToolsOpen) break;
+      if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
       const activityKey = `library-${item.id}`;
       upsertFetchToolActivity(key, activityKey, item.title, 'running', `Processing ${processed + 1}/${total}...`);
       let activityStatus: FetchToolActivityEntry['status'] = 'success';
@@ -2498,13 +3220,15 @@
           headers: mediaHeaders(),
           body: spec.mode === 'price' ? undefined : JSON.stringify({ mode: spec.mode, force: includePopulated }),
         });
+        if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
         if (response.status === 401) {
           adminToken = '';
           localStorage.removeItem('ps2-admin-token');
           updateFetchToolState(key, { errorText: 'Session expired. Log in again.' });
           break;
         }
-        const payload = await response.json().catch(() => null);
+        const payload = await response.json();
+        if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
         if (!response.ok) {
           errors += 1;
           const message = payload?.detail || `Could not fetch ${spec.label} for ${item.title}.`;
@@ -2520,6 +3244,7 @@
           activityMessage = `Updated (${processed + 1}/${total}).`;
         }
       } catch {
+        if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
         errors += 1;
         const message = `Could not fetch ${spec.label} for ${item.title}.`;
         updateFetchToolState(key, { errorText: message });
@@ -2534,11 +3259,15 @@
         updatedCount,
         statusText: `Processing ${processed}/${total}... Updated ${updatedCount}.`,
       });
-      if (fetchToolsCancelRequested || !fetchToolsOpen) break;
+      if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
       await sleep(1100);
     }
 
-    if (fetchToolsCancelRequested || processed < total) {
+    if (runId !== fetchToolsRunId) {
+      void Promise.all([loadAllMedia(), loadMedia()]);
+      return;
+    }
+    if (fetchToolsCancelRequested || !fetchToolsOpen || processed < libraryTargets.length) {
       updateFetchToolState(key, {
         running: false,
         runningAction: null,
@@ -2552,7 +3281,7 @@
     if (wishlistTargets.length) {
       const wishlistKind = spec.category === 'Games' ? 'games' : 'music';
       for (const item of wishlistTargets) {
-        if (fetchToolsCancelRequested || !fetchToolsOpen) break;
+        if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
         const activityKey = `wishlist-${item.wishlistId}`;
         upsertFetchToolActivity(key, activityKey, item.title, 'running', `Processing ${processed + 1}/${total}...`);
         let activityStatus: FetchToolActivityEntry['status'] = 'success';
@@ -2568,14 +3297,21 @@
                   : { title: item.title, platform: item.platform ?? selectedConsole ?? '', item_id: null },
               ),
             });
+            if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
             if (response.status === 401) {
               adminToken = '';
               localStorage.removeItem('ps2-admin-token');
               updateFetchToolState(key, { errorText: 'Session expired. Log in again.' });
               break;
             }
-            const payload = await response.json().catch(() => null);
-            if (response.ok) {
+            const payload = await response.json();
+            if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
+            if (response.ok && wishlistFetchTargetChanged(wishlistKind, item)) {
+              errors += 1;
+              activityStatus = 'error';
+              activityMessage = 'Wish list changed while fetching; review changes in all tabs before retrying.';
+              updateFetchToolState(key, { errorText: activityMessage });
+            } else if (response.ok) {
               const nextItem = spec.mode === 'price'
                 ? applyPriceFetchToWishlistItem(item, payload)
                 : applyGameFetchToWishlistItem(item, payload, spec.mode, includePopulated);
@@ -2583,7 +3319,7 @@
                 updatedCount += 1;
                 gameWishlist = gameWishlist.map((entry) => entry.wishlistId === item.wishlistId ? nextItem : entry);
                 if (selectedWishlistItem?.wishlistId === item.wishlistId) selectedWishlistItem = nextItem;
-                persistGameWishlist();
+                persistGameWishlist(new Map([[item.wishlistId, item]]));
                 activityMessage = `Updated (${processed + 1}/${total}).`;
               }
             } else {
@@ -2599,23 +3335,33 @@
               headers: mediaHeaders(),
               body: JSON.stringify({ title: item.title, artist: item.artist ?? '' }),
             });
+            if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
             if (response.status === 401) {
               adminToken = '';
               localStorage.removeItem('ps2-admin-token');
               updateFetchToolState(key, { errorText: 'Session expired. Log in again.' });
               break;
             }
-            const payload = await response.json().catch(() => null);
+            const payload = await response.json();
+            if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
             if (response.ok) {
               const nextItem = spec.mode === 'price'
                 ? applyPriceFetchToWishlistItem(item, payload)
                 : applyMusicFetchToWishlistItem(item, payload, spec.mode, includePopulated);
               if (JSON.stringify(nextItem) !== JSON.stringify(item)) {
-                updatedCount += 1;
-                musicWishlist = musicWishlist.map((entry) => entry.wishlistId === item.wishlistId ? nextItem : entry);
-                if (selectedWishlistItem?.wishlistId === item.wishlistId) selectedWishlistItem = nextItem;
-                persistMusicWishlist();
-                activityMessage = `Updated (${processed + 1}/${total}).`;
+                const result = await changeMusicWishlist(item, nextItem, false,
+                  () => runId === fetchToolsRunId && !fetchToolsCancelRequested && fetchToolsOpen);
+                if (result === 'cancelled') break;
+                if (result === 'conflict') {
+                  errors += 1;
+                  activityStatus = 'error';
+                  activityMessage = 'Wish list changed while fetching; the result was saved for conflict review.';
+                  updateFetchToolState(key, { errorText: activityMessage });
+                } else {
+                  updatedCount += 1;
+                  if (JSON.stringify(selectedWishlistItem) === JSON.stringify(item)) selectedWishlistItem = nextItem;
+                  activityMessage = `Updated (${processed + 1}/${total}).`;
+                }
               }
             } else {
               errors += 1;
@@ -2626,6 +3372,7 @@
             }
           }
         } catch {
+          if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
           errors += 1;
           const message = `Could not fetch ${spec.label} for ${item.title} wish list entry.`;
           updateFetchToolState(key, { errorText: message });
@@ -2640,9 +3387,24 @@
           updatedCount,
           statusText: `Processing ${processed}/${total}... Updated ${updatedCount}.`,
         });
-        if (fetchToolsCancelRequested || !fetchToolsOpen) break;
+        if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
         await sleep(1100);
       }
+    }
+
+    if (runId !== fetchToolsRunId) {
+      void Promise.all([loadAllMedia(), loadMedia()]);
+      return;
+    }
+    if (fetchToolsCancelRequested || !fetchToolsOpen || processed < total) {
+      updateFetchToolState(key, {
+        running: false,
+        runningAction: null,
+        statusText: `Stopped at ${processed}/${total}.`,
+      });
+      fetchToolsBusy = false;
+      await Promise.all([loadAllMedia(), loadMedia()]);
+      return;
     }
 
     updateFetchToolState(key, {
@@ -2678,8 +3440,35 @@
     }
   }
 
+  function readPriceResult(payload: unknown, expectedId?: number) {
+    if (!payload || typeof payload !== 'object') throw new Error('Invalid price response.');
+    const result = payload as Record<string, unknown>;
+    if ((expectedId !== undefined && result.id !== expectedId)
+      || typeof result.price_data_json !== 'string'
+      || typeof result.price_last_fetched_at !== 'string'
+      || !result.price_last_fetched_at.trim()) {
+      throw new Error('Invalid price response.');
+    }
+    const price = JSON.parse(result.price_data_json) as unknown;
+    if (!price || typeof price !== 'object' || Array.isArray(price)) throw new Error('Invalid price response.');
+    return {
+      price_data_json: result.price_data_json,
+      price_last_fetched_at: result.price_last_fetched_at,
+    };
+  }
+
+  function applyOwnedPriceResult(id: number, price: ReturnType<typeof readPriceResult>) {
+    allMedia = allMedia.map((entry) => entry.id === id ? { ...entry, ...price } : entry);
+    media = media.map((entry) => entry.id === id ? { ...entry, ...price } : entry);
+    if (selectedItem?.id === id && !isWishlistMediaItem(selectedItem)) {
+      selectedItem = { ...selectedItem, ...price };
+    }
+  }
+
   async function fetchDetailPriceData() {
     if (!detailItem || detailPriceFetchBusy) return;
+    const wishlistTarget = detailIsWishlist ? selectedWishlistItem : null;
+    const targetId = detailItem.id;
 
     detailPriceFetchError = '';
     detailPriceFetchStatus = 'Fetching latest pricing data...';
@@ -2720,14 +3509,20 @@
         return;
       }
 
-      if (detailIsWishlist && selectedWishlistItem) {
-        updateWishlistMediaItem({
-          ...selectedWishlistItem,
-          price_data_json: (payload as MediaItem | null)?.price_data_json ?? null,
-          price_last_fetched_at: (payload as MediaItem | null)?.price_last_fetched_at ?? null,
+      const price = readPriceResult(payload, wishlistTarget ? undefined : targetId);
+      if (wishlistTarget) {
+        if (selectedWishlistItem?.wishlistId !== wishlistTarget.wishlistId) throw new Error('Wish list selection changed.');
+        const applied = await updateWishlistMediaItem(wishlistTarget, {
+          ...wishlistTarget,
+          ...price,
         });
+        if (!applied) {
+          detailPriceFetchStatus = 'Price change saved for conflict review.';
+          detailPriceFetchProgress = 100;
+          return;
+        }
       } else {
-        upsertMediaItem(payload as MediaItem);
+        applyOwnedPriceResult(targetId, price);
       }
       detailPriceFetchStatus = 'Price data updated.';
       detailPriceFetchProgress = 100;
@@ -2797,6 +3592,8 @@
 
   async function applyPriceAlternative(candidate: Record<string, any>) {
     if (!detailItem || detailPriceFetchBusy) return;
+    const wishlistTarget = detailIsWishlist ? selectedWishlistItem : null;
+    const targetId = detailItem.id;
 
     detailPriceFetchError = '';
     detailPriceFetchStatus = 'Applying selected pricing source...';
@@ -2845,14 +3642,20 @@
         return;
       }
 
-      if (detailIsWishlist && selectedWishlistItem) {
-        updateWishlistMediaItem({
-          ...selectedWishlistItem,
-          price_data_json: (payload as MediaItem | null)?.price_data_json ?? null,
-          price_last_fetched_at: (payload as MediaItem | null)?.price_last_fetched_at ?? null,
+      const price = readPriceResult(payload, wishlistTarget ? undefined : targetId);
+      if (wishlistTarget) {
+        if (selectedWishlistItem?.wishlistId !== wishlistTarget.wishlistId) throw new Error('Wish list selection changed.');
+        const applied = await updateWishlistMediaItem(wishlistTarget, {
+          ...wishlistTarget,
+          ...price,
         });
+        if (!applied) {
+          detailPriceFetchStatus = 'Price change saved for conflict review.';
+          detailPriceFetchProgress = 100;
+          return;
+        }
       } else {
-        upsertMediaItem(payload as MediaItem);
+        applyOwnedPriceResult(targetId, price);
       }
       detailPriceFetchStatus = 'Price data updated.';
       detailPriceFetchProgress = 100;
@@ -2912,9 +3715,9 @@
 
     try {
       if (detailIsWishlist && selectedWishlistItem) {
-        updateWishlistItemStarRating(selectedWishlistItem, nextRating);
+        const applied = await updateWishlistItemStarRating(selectedWishlistItem, nextRating);
         detailInitialStarRating = nextRating;
-        detailRatingMessage = 'Saved.';
+        detailRatingMessage = applied ? 'Saved.' : 'Saved for conflict review.';
         return;
       }
 
@@ -3281,10 +4084,10 @@
     bulkProgressPercent = 0;
     bulkStatusText = '';
     bulkErrorText = '';
+    bulkResultsContext = '';
   }
 
-  function bulkUploadHintText() {
-    const section = activeBulkUploadSection();
+  function bulkUploadHintText(section: BulkUploadSection) {
     if (section === 'console') {
       return 'One console per line. Optional: System Name | Short Name | Logo URL | disc|cartridge|hybrid';
     }
@@ -3294,8 +4097,7 @@
     return 'One album per line: Album Title - Artist';
   }
 
-  function bulkUploadPlaceholder() {
-    const section = activeBulkUploadSection();
+  function bulkUploadPlaceholder(section: BulkUploadSection) {
     if (section === 'console') {
       return 'PlayStation 5\nNintendo Switch | NSW\nSega Saturn | SAT | https://example.com/logo.png | disc';
     }
@@ -3305,8 +4107,7 @@
     return 'Nevermind - Nirvana\nAbbey Road - The Beatles';
   }
 
-  function bulkUploadActionLabel() {
-    const section = activeBulkUploadSection();
+  function bulkUploadActionLabel(section: BulkUploadSection) {
     if (section === 'console') return 'Upload Consoles';
     if (section === 'games') return 'Upload Games';
     return 'Upload Albums';
@@ -3316,7 +4117,7 @@
     return parts.map((part) => (part ?? '').trim().toLowerCase()).join('::');
   }
 
-  function buildWishlistConsoleFromBulkLine(line: string) {
+  function buildWishlistConsoleFromBulkLine(line: string): { error: string } | { item: WishlistSystemItem } {
     const segments = line.split('|').map((segment) => segment.trim());
     const name = segments[0] ?? '';
     if (!name) {
@@ -3361,7 +4162,7 @@
     return { title, artist };
   }
 
-  function buildWishlistMediaFromBulkLine(kind: 'games' | 'music', line: string, platform: string) {
+  function buildWishlistMediaFromBulkLine(kind: 'games' | 'music', line: string, platform: string): { error: string } | { item: WishlistMediaItem } {
     if (kind === 'games') {
       const title = normalizeGameTitle(line);
       if (!title) {
@@ -3431,11 +4232,10 @@
     } as const;
   }
 
-  async function bulkUploadWishlist(lines: string[], bulkPlatform: string) {
+  async function bulkUploadWishlist(lines: string[], bulkPlatform: string, section: WishlistAdminSection) {
     const nextResults: BulkResultEntry[] = [];
     let successCount = 0;
     let errorCount = 0;
-    const section = wishlistAdminSection;
     const seenKeys = new Set<string>();
     const existingKeys = new Set(
       (section === 'console'
@@ -3457,11 +4257,14 @@
           if (existingKeys.has(dedupeKey) || seenKeys.has(dedupeKey)) {
             uploadError = 'Console is already on the wish list.';
           } else {
-            seenKeys.add(dedupeKey);
-            consoleWishlist = [built.item, ...consoleWishlist];
-            persistConsoleWishlist();
-            successCount += 1;
-            nextResults.push({ line, status: 'success', message: `Added: ${built.item.name}` });
+            const result = await changeConsoleWishlist(null, built.item);
+            if (result === 'applied') {
+              seenKeys.add(dedupeKey);
+              successCount += 1;
+              nextResults.push({ line, status: 'success', message: `Added: ${built.item.name}` });
+            } else {
+              uploadError = 'Entry changed; review the saved conflict.';
+            }
           }
         }
       } else {
@@ -3477,16 +4280,18 @@
               ? 'Game is already on the wish list for this platform.'
               : 'Album is already on the wish list.';
           } else {
-            seenKeys.add(dedupeKey);
             if (section === 'games') {
               gameWishlist = [built.item, ...gameWishlist];
               persistGameWishlist();
             } else {
-              musicWishlist = [built.item, ...musicWishlist];
-              persistMusicWishlist();
+              const result = await changeMusicWishlist(null, built.item);
+              if (result !== 'applied') uploadError = 'Entry changed; review the saved conflict.';
             }
-            successCount += 1;
-            nextResults.push({ line, status: 'success', message: `Added: ${built.item.title}` });
+            if (!uploadError) {
+              seenKeys.add(dedupeKey);
+              successCount += 1;
+              nextResults.push({ line, status: 'success', message: `Added: ${built.item.title}` });
+            }
           }
         }
       }
@@ -3523,16 +4328,19 @@
     adminError = '';
     adminMessage = '';
     const lines = bulkText.split('\n').map((l) => l.trim()).filter(Boolean);
+    const uploadTab = libraryAdminTab;
+    const section = activeBulkUploadSection();
     bulkTotalCount = lines.length;
     bulkProcessedCount = 0;
     bulkProgressPercent = 0;
     bulkStatusText = lines.length ? `Starting upload for ${lines.length} item${lines.length === 1 ? '' : 's'}...` : '';
     if (!lines.length) { bulkBusy = false; return; }
+    bulkResultsContext = `${section === 'console' ? 'Console' : section === 'games' ? 'Game' : 'Music'} ${uploadTab === 'wishlists' ? 'wish list' : 'library'}`;
     const fallbackBulkPlatform = (selectedConsole ?? activeConsole?.name ?? '').trim();
-    const bulkPlatform = activeBulkUploadSection() === 'games'
+    const bulkPlatform = section === 'games'
       ? (adminSearchPlatform === 'All' ? fallbackBulkPlatform : adminSearchPlatform.trim())
       : '';
-    if (activeBulkUploadSection() === 'games' && !bulkPlatform) {
+    if (section === 'games' && !bulkPlatform) {
       adminError = 'Select a platform filter above before bulk uploading games.';
       bulkErrorText = adminError;
       bulkStatusText = 'Upload blocked: select a platform first.';
@@ -3540,9 +4348,9 @@
       return;
     }
 
-    if (libraryAdminTab === 'wishlists') {
+    if (uploadTab === 'wishlists') {
       try {
-        await bulkUploadWishlist(lines, bulkPlatform);
+        await bulkUploadWishlist(lines, bulkPlatform, section);
       } catch {
         adminError = 'Bulk upload failed.';
         bulkErrorText = adminError;
@@ -3556,50 +4364,35 @@
       return;
     }
 
-    const endpointCandidates = libraryAdminTab === 'games'
-      ? ['/api/bulk/games', '/api/bulk-games', '/api/games/bulk']
-      : ['/api/bulk/music', '/api/bulk-music', '/api/music/bulk'];
+    const endpoint = uploadTab === 'games' ? '/api/bulk/games' : '/api/bulk/music';
     const nextResults: BulkResultEntry[] = [];
     let successCount = 0;
     let errorCount = 0;
     let needsReviewCount = 0;
     let unavailableResourceCount = 0;
+    let unconfirmedCount = 0;
+    const markUnconfirmed = (line: string) => {
+      unconfirmedCount += 1;
+      nextResults.push({
+        line,
+        status: 'error',
+        unconfirmed: true,
+        message: 'Result unconfirmed. Check the library before retrying; this item may already have been added.',
+      });
+    };
 
     try {
       for (const line of lines) {
         try {
-          let response: Response | null = null;
-          const platformCandidates = libraryAdminTab === 'games'
-            ? (() => {
-              const aliases = launchboxPlatformCandidates(bulkPlatform);
-              return aliases.length ? aliases : [bulkPlatform];
-            })()
-            : [''];
-
-          endpointLoop: for (let endpointIndex = 0; endpointIndex < endpointCandidates.length; endpointIndex += 1) {
-            const endpoint = endpointCandidates[endpointIndex];
-            for (const attemptedPlatform of platformCandidates) {
-              const nextResponse = await fetch(apiPath(endpoint), {
-                method: 'POST',
-                headers: mediaHeaders(),
-                body: JSON.stringify(
-                  libraryAdminTab === 'games'
-                    ? { items: [line], platform: attemptedPlatform }
-                    : { items: [line] }
-                ),
-              });
-
-              response = nextResponse;
-              // Retry legacy routes and platform aliases only for likely route/match issues.
-              if (![404, 405, 409].includes(nextResponse.status)) {
-                break endpointLoop;
-              }
-            }
-          }
-
-          if (!response) {
-            throw new Error('No bulk endpoint response received.');
-          }
+          const response = await fetch(apiPath(endpoint), {
+            method: 'POST',
+            headers: mediaHeaders(),
+            body: JSON.stringify(
+              uploadTab === 'games'
+                ? { items: [line], platform: bulkPlatform }
+                : { items: [line] }
+            ),
+          });
 
           if (response.status === 401) {
             adminToken = '';
@@ -3620,7 +4413,9 @@
           }
 
           const data = await response.json().catch(() => null);
-          if (!response.ok) {
+          if (response.status >= 500) {
+            markUnconfirmed(line);
+          } else if (!response.ok) {
             const detail = typeof data?.detail === 'string' && data.detail.trim()
               ? data.detail
               : `Request failed (${response.status})`;
@@ -3631,64 +4426,65 @@
             });
             errorCount += 1;
           } else {
-            const singleResult = Array.isArray(data?.results) && data.results.length ? data.results[0] : null;
-            const status: 'success' | 'error' | 'needs_review' = singleResult?.status === 'success'
-              ? 'success'
-              : singleResult?.status === 'needs_review'
-                ? 'needs_review'
-                : 'error';
-            const statusNote = typeof singleResult?.status_note === 'string' ? singleResult.status_note.trim() : '';
-            const unavailableResources = Array.isArray(singleResult?.unavailable_resources)
-              ? singleResult.unavailable_resources.filter((entry: unknown) => typeof entry === 'string' && entry.trim())
-              : [];
-            if (status === 'success') {
-              successCount += 1;
-              if (statusNote || unavailableResources.length) {
-                unavailableResourceCount += 1;
-              }
-            } else if (status === 'needs_review') {
-              needsReviewCount += 1;
+            const singleResult = Array.isArray(data?.results) && data.results.length === 1 ? data.results[0] : null;
+            const validResult = singleResult?.line === line && (
+              (singleResult.status === 'error' && typeof singleResult.error === 'string')
+              || (['success', 'needs_review'].includes(singleResult.status)
+                && Number.isSafeInteger(singleResult.id) && singleResult.id > 0)
+            );
+            if (!validResult) {
+              markUnconfirmed(line);
             } else {
-              errorCount += 1;
+              const status: 'success' | 'error' | 'needs_review' = singleResult.status;
+              const statusNote = typeof singleResult?.status_note === 'string' ? singleResult.status_note.trim() : '';
+              const unavailableResources = Array.isArray(singleResult?.unavailable_resources)
+                ? singleResult.unavailable_resources.filter((entry: unknown) => typeof entry === 'string' && entry.trim())
+                : [];
+              if (status === 'success') {
+                successCount += 1;
+                if (statusNote || unavailableResources.length) {
+                  unavailableResourceCount += 1;
+                }
+              } else if (status === 'needs_review') {
+                needsReviewCount += 1;
+              } else {
+                errorCount += 1;
+              }
+              nextResults.push({
+                line: singleResult?.line ?? line,
+                status,
+                uploadKind: uploadTab,
+                message: status === 'success'
+                  ? (statusNote
+                    ? `Added: ${singleResult?.title ?? 'Created item'} (${statusNote})`
+                    : `Added: ${singleResult?.title ?? 'Created item'}`)
+                  : status === 'needs_review'
+                    ? `Needs review: ${singleResult?.title ?? 'Created item'} (${singleResult?.error ?? 'Ambiguous match'})`
+                    : `Error: ${singleResult?.error ?? 'Unknown upload error'}`,
+                id: typeof singleResult?.id === 'number' ? singleResult.id : undefined,
+                platform: bulkPlatform || undefined,
+                candidates: Array.isArray(singleResult?.candidates) ? singleResult.candidates : undefined,
+              });
             }
-            nextResults.push({
-              line: singleResult?.line ?? line,
-              status,
-              message: status === 'success'
-                ? (statusNote
-                  ? `Added: ${singleResult?.title ?? 'Created item'} (${statusNote})`
-                  : `Added: ${singleResult?.title ?? 'Created item'}`)
-                : status === 'needs_review'
-                  ? `Needs review: ${singleResult?.title ?? 'Created item'} (${singleResult?.error ?? 'Ambiguous match'})`
-                  : `Error: ${singleResult?.error ?? 'Unknown upload error'}`,
-              id: typeof singleResult?.id === 'number' ? singleResult.id : undefined,
-              platform: bulkPlatform || undefined,
-              candidates: Array.isArray(singleResult?.candidates) ? singleResult.candidates : undefined,
-            });
           }
         } catch {
-          nextResults.push({
-            line,
-            status: 'error',
-            message: 'Error: Network failure while uploading this line.',
-          });
-          errorCount += 1;
+          markUnconfirmed(line);
         }
 
         bulkProcessedCount += 1;
         bulkProgressPercent = Math.round((bulkProcessedCount / bulkTotalCount) * 100);
         bulkResults = [...nextResults];
         const remaining = Math.max(0, bulkTotalCount - bulkProcessedCount);
-        bulkStatusText = `Processed ${bulkProcessedCount}/${bulkTotalCount}. ${remaining} remaining. ${successCount} succeeded, ${errorCount} failed${needsReviewCount ? `, ${needsReviewCount} need review` : ''}.`;
+        bulkStatusText = `Processed ${bulkProcessedCount}/${bulkTotalCount}. ${remaining} remaining. ${successCount} succeeded, ${errorCount} failed${needsReviewCount ? `, ${needsReviewCount} need review` : ''}${unconfirmedCount ? `, ${unconfirmedCount} unconfirmed` : ''}.`;
       }
 
       if (!bulkStatusText && bulkTotalCount > 0) {
         bulkStatusText = `Processed ${bulkProcessedCount}/${bulkTotalCount}. ${successCount} succeeded, ${errorCount} failed${needsReviewCount ? `, ${needsReviewCount} need review` : ''}.`;
       }
-      if (unavailableResourceCount > 0) {
+      if (unconfirmedCount > 0) {
+        bulkErrorText = `${unconfirmedCount} result${unconfirmedCount === 1 ? ' is' : 's are'} unconfirmed. Check the library before retrying.`;
+      } else if (unavailableResourceCount > 0) {
         bulkErrorText = `${unavailableResourceCount} successful item${unavailableResourceCount === 1 ? '' : 's'} had missing LaunchBox artwork resources. See details below.`;
-      } else if (needsReviewCount > 0) {
-        bulkErrorText = `${needsReviewCount} item${needsReviewCount === 1 ? '' : 's'} need review - ambiguous match. Resolve below.`;
       } else if (errorCount > 0) {
         bulkErrorText = `${errorCount} item${errorCount === 1 ? '' : 's'} failed. See details below.`;
       }
@@ -3705,16 +4501,23 @@
     }
   }
 
-  function updateBulkResultEntry(target: BulkResultEntry, patch: Partial<BulkResultEntry>) {
-    bulkResults = bulkResults.map((entry) => (entry === target ? { ...entry, ...patch } : entry));
+  function updateBulkResultEntry(id: number, patch: Partial<BulkResultEntry>) {
+    bulkResults = bulkResults.map((entry) => (entry.id === id ? { ...entry, ...patch } : entry));
+    const succeeded = bulkResults.filter((entry) => entry.status === 'success').length;
+    const failed = bulkResults.filter((entry) => entry.status === 'error' && !entry.unconfirmed).length;
+    const unconfirmed = bulkResults.filter((entry) => entry.unconfirmed).length;
+    const review = bulkResults.filter((entry) => entry.status === 'needs_review').length;
+    const remaining = Math.max(0, bulkTotalCount - bulkProcessedCount);
+    bulkStatusText = `Processed ${bulkProcessedCount}/${bulkTotalCount}. ${remaining} remaining. ${succeeded} succeeded, ${failed} failed${review ? `, ${review} need review` : ''}${unconfirmed ? `, ${unconfirmed} unconfirmed` : ''}.`;
   }
 
   async function resolveBulkReviewItem(result: BulkResultEntry, candidate: Record<string, any>) {
-    if (!result.id || result.resolving) return;
-    updateBulkResultEntry(result, { resolving: true });
+    if (!result.id || !result.uploadKind || result.resolving) return;
+    const id = result.id;
+    updateBulkResultEntry(id, { resolving: true });
 
     try {
-      const isGame = libraryAdminTab === 'games';
+      const isGame = result.uploadKind === 'games';
       const response = isGame
         ? await fetch(apiPath('/api/launchbox/game-data'), {
             method: 'POST',
@@ -3736,20 +4539,20 @@
         adminToken = '';
         localStorage.removeItem('ps2-admin-token');
         adminError = 'Session expired. Log in again.';
-        updateBulkResultEntry(result, { resolving: false });
+        updateBulkResultEntry(id, { resolving: false });
         return;
       }
 
       const data = await response.json().catch(() => null);
       if (!response.ok) {
-        updateBulkResultEntry(result, {
+        updateBulkResultEntry(id, {
           resolving: false,
           message: `Needs review: ${data?.detail || 'Could not apply the selected match.'}`,
         });
         return;
       }
 
-      updateBulkResultEntry(result, {
+      updateBulkResultEntry(id, {
         resolving: false,
         resolved: true,
         status: 'success',
@@ -3757,7 +4560,7 @@
       });
       await Promise.all([loadAllMedia(), loadMedia()]);
     } catch {
-      updateBulkResultEntry(result, { resolving: false, message: 'Needs review: Network failure while resolving.' });
+      updateBulkResultEntry(id, { resolving: false, message: 'Needs review: Network failure while resolving.' });
     }
   }
 
@@ -4256,14 +5059,25 @@
   }
 
   async function loadAllMedia() {
-    const response = await fetch(apiPath('/api/media'));
-    if (!response.ok) return;
-    const data = await response.json();
-    allMedia = applyLocalStarRatingOverrides(data);
+    const requestId = ++allMediaLoadRequestId;
+    allMediaLoadState = 'loading';
+    try {
+      const response = await fetch(apiPath('/api/media'));
+      if (!response.ok) throw new Error(`Collection request failed (${response.status}).`);
+      const data = await response.json();
+      if (requestId !== allMediaLoadRequestId) return;
+      allMedia = applyLocalStarRatingOverrides(data);
+      allMediaLoadState = 'ready';
+    } catch (error) {
+      if (requestId !== allMediaLoadRequestId) return;
+      console.error('Could not load collection overview:', error);
+      allMediaLoadState = 'error';
+    }
   }
 
   async function loadMedia(nextCategory: Category | null = category, nextConsole: string | null = selectedConsole) {
     const requestId = ++mediaLoadRequestId;
+    libraryLoadError = '';
 
     if (!nextCategory) {
       libraryLoading = false;
@@ -4300,27 +5114,27 @@
       params.set('platform', nextConsole);
     }
 
-    const response = await fetch(apiPath(`/api/media?${params.toString()}`));
-    if (requestId !== mediaLoadRequestId) return;
+    try {
+      const response = await fetch(apiPath(`/api/media?${params.toString()}`));
+      if (!response.ok) throw new Error(`Library request failed (${response.status}).`);
+      const data = await response.json();
+      if (requestId !== mediaLoadRequestId) return;
 
-    if (!response.ok) {
+      media = applyLocalStarRatingOverrides(data);
       libraryLoading = false;
-      media = [];
-      return;
+      page = 0;
+      librarySearch = '';
+      librarySearchOpen = false;
+      libraryPlayersFilter = null;
+      playersDropdownOpen = false;
+      libraryStarFilter = null;
+      starDropdownOpen = false;
+    } catch (error) {
+      if (requestId !== mediaLoadRequestId) return;
+      console.error('Could not load library:', error);
+      libraryLoading = false;
+      libraryLoadError = 'Could not load your library. Check your connection and try again.';
     }
-
-    const data = await response.json();
-    if (requestId !== mediaLoadRequestId) return;
-
-    media = applyLocalStarRatingOverrides(data);
-    libraryLoading = false;
-    page = 0;
-    librarySearch = '';
-    librarySearchOpen = false;
-    libraryPlayersFilter = null;
-    playersDropdownOpen = false;
-    libraryStarFilter = null;
-    starDropdownOpen = false;
   }
 
   function unlockBootAudio() {
@@ -4454,14 +5268,14 @@
           video.addEventListener('loadedmetadata', () => resolve(), { once: true });
         });
       }
+      if (stage !== 'boot' || video !== bootVideoRef) return;
 
       const startAt = Math.max(0, bootResumeAtSix ? BOOT_SKIP_TIME : bootStartAt);
       video.currentTime = Math.max(video.currentTime, startAt);
       const shouldFadeAudioIn = bootAudioFadeInMs > 0;
       video.volume = shouldFadeAudioIn ? 0 : 1;
 
-      // Start muted by default. First click unmutes.
-      setBootMuted(true);
+      setBootMuted(bootMuted);
       try {
         await video.play();
       } catch {
@@ -4675,29 +5489,56 @@
   }
 
   async function loadSystemsFromAPI() {
+    const generation = ++systemLoadGeneration;
+    systemLoadState = 'loading';
     try {
       const response = await fetch(apiPath('/api/systems'));
-      if (response.ok) {
-        const systems = await response.json();
-        editableSystems = systems.map((s: any) => ({
-          id: s.id,
-          name: s.name,
-          shortName: s.shortName,
-          logo: s.logo,
-          logoImage: normalizeSystemLogoImage(s.logoImage),
-          caseType: s.caseType ?? undefined,
-          appearancePreset: s.appearancePreset ?? null,
-          isCartridgeInferred: Boolean(s.isCartridgeInferred),
-          displayOrder: s.displayOrder ?? 0,
-        }));
-      } else {
-        console.warn('Failed to load systems from API, using defaults');
-        loadSystemsFromStorage();
+      if (!response.ok) throw new Error(`System request failed (${response.status}).`);
+      const systems: unknown = await response.json();
+      if (!Array.isArray(systems) || !systems.every(isSystemResponse)
+        || new Set(systems.map((system) => system.id)).size !== systems.length) {
+        throw new Error('Invalid system list response.');
       }
+      if (generation !== systemLoadGeneration) return;
+      editableSystems = systems.map((system) => ({
+        ...system,
+        logoImage: normalizeSystemLogoImage(system.logoImage),
+        caseType: system.caseType ?? undefined,
+      }));
+      hasLoadedSystems = true;
+      systemLoadState = 'ready';
+      if (systemError === 'Load the current system list before making changes.') systemError = '';
     } catch (error) {
-      console.warn('Error loading systems from API:', error);
-      loadSystemsFromStorage();
+      if (generation !== systemLoadGeneration) return;
+      console.error('Could not load systems:', error);
+      if (!hasLoadedSystems) {
+        try {
+          loadSystemsFromStorage();
+        } catch (storageError) {
+          console.error('Could not load fallback systems:', storageError);
+        }
+      }
+      systemLoadState = 'error';
     }
+  }
+
+  function isSystemResponse(value: unknown): value is Omit<EditableSystem, 'caseType'> & { caseType?: EditableSystem['caseType'] | null } {
+    if (!value || typeof value !== 'object') return false;
+    const system = value as Record<string, unknown>;
+    return typeof system.id === 'string' && !!system.id.trim()
+      && typeof system.name === 'string' && !!system.name.trim()
+      && typeof system.shortName === 'string' && typeof system.logo === 'string'
+      && (system.logoImage === null || typeof system.logoImage === 'string')
+      && (system.caseType === undefined || system.caseType === null || system.caseType === 'disc' || system.caseType === 'cartridge' || system.caseType === 'hybrid')
+      && (system.appearancePreset === undefined || system.appearancePreset === null || typeof system.appearancePreset === 'string')
+      && (system.isCartridgeInferred === undefined || typeof system.isCartridgeInferred === 'boolean')
+      && (system.displayOrder === undefined || typeof system.displayOrder === 'number');
+  }
+
+  function canChangeSystems() {
+    if (systemLoadState === 'ready') return true;
+    systemError = 'Load the current system list before making changes.';
+    return false;
   }
 
   function initializeDefaultSystems(): EditableSystem[] {
@@ -4761,6 +5602,7 @@
 
   async function addSystem() {
     systemError = '';
+    if (!canChangeSystems()) return;
     const name = newSystemName.trim();
     if (!name) {
       systemError = 'System name is required.';
@@ -4805,6 +5647,7 @@
   }
 
   async function removeSystem(systemId: string) {
+    if (!canChangeSystems()) return;
     const removedSystem = editableSystems.find((s) => s.id === systemId);
     try {
       const response = await fetch(apiPath(`/api/systems/${encodeURIComponent(systemId)}`), {
@@ -4832,6 +5675,7 @@
   }
 
   async function updateSystem(systemId: string, updates: Partial<EditableSystem> & { caseType?: EditableSystem['caseType'] | '' }) {
+    if (!canChangeSystems()) return;
     try {
       const system = editableSystems.find((s) => s.id === systemId);
       if (!system) return;
@@ -4849,6 +5693,21 @@
       });
       if (response.ok) {
         await loadSystemsFromAPI();
+        const newName = updates.name?.trim() || system.name;
+        if (newName !== system.name) {
+          if (selectedConsole === system.name) selectedConsole = newName;
+          if (adminSearchPlatform === system.name) adminSearchPlatform = newName;
+          if (selectedItem?.category === 'Games' && selectedItem.platform === system.name && !isWishlistMediaItem(selectedItem)) {
+            selectedItem = { ...selectedItem, platform: newName };
+          }
+          await Promise.all([loadAllMedia(), loadGameWishlistFromServer()]);
+          if (stage === 'library' && category === 'Games') await loadMedia(category, selectedConsole);
+          if (gameWishlist.some((item) => item.platform === system.name)) {
+            systemError = 'Some local or pending game wish-list entries still use the old system name. Review their platforms and any sync conflicts.';
+          } else if (gameWishlistLoadError) {
+            systemError = 'System renamed, but the game wish list could not be refreshed. Review it after reconnecting.';
+          }
+        }
       } else {
         const error = await response.json();
         systemError = error.detail || 'Failed to update system';
@@ -4893,6 +5752,10 @@
 
   async function handleSystemDrop(event: DragEvent, targetSystemId: string) {
     event.preventDefault();
+    if (!canChangeSystems()) {
+      draggedSystemId = null;
+      return;
+    }
     if (!draggedSystemId || draggedSystemId === targetSystemId) {
       draggedSystemId = null;
       return;
@@ -4939,6 +5802,7 @@
   }
 
   function saveEditSystem() {
+    if (!canChangeSystems()) return;
     if (!editingSystemId) return;
     const name = editingSystemName.trim();
     if (!name) {
@@ -5138,6 +6002,7 @@
     if (libraryAdminTab === 'wishlists' && wishlistAdminSection === 'console') {
       resetWishlistSystemForm();
       wishlistEditingId = 'new';
+      wishlistCreating = true;
       return;
     }
 
@@ -5148,6 +6013,7 @@
     };
     if (libraryAdminTab === 'wishlists') {
       wishlistEditingId = 'new';
+      wishlistCreating = true;
     } else {
       adminEditingId = -1;
     }
@@ -5256,6 +6122,7 @@
       localStorage.setItem('ps2-admin-token', adminToken);
       adminPassword = '';
       adminMessage = 'Admin mode enabled.';
+      void syncGameWishlistToServer();
       await loadAllMedia();
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') {
@@ -5319,32 +6186,12 @@
     const normalizedTitle = normalizeGameTitle(adminForm.title);
 
     adminBusy = true;
-    const releaseDate = adminForm.release_date ? adminForm.release_date.trim() : '';
-    const releaseYear = releaseDate ? Number(releaseDate.slice(0, 4)) : (adminForm.year_released ? Number(adminForm.year_released) : null);
-    const existingItem = adminContextItem;
-    const gameGenres = isGames ? normalizeSelectionValues(adminForm.gameGenres) : [];
-    const publishers = isGames ? normalizeSelectionValues(adminForm.publishers) : [];
+    const existingItem = adminForm.id !== null && adminContextItem?.id === adminForm.id && !isWishlistMediaItem(adminContextItem)
+      ? adminContextItem : null;
     const payload = {
-      title: normalizedTitle || adminForm.title.trim(),
-      category: adminForm.category,
-      platform: isGames ? adminForm.platform.trim() || null : null,
-      genre: isGames ? (gameGenres[0] ?? '') : adminForm.musicGenre.trim(),
-      genres: isGames ? combineSelectionValues(gameGenres) : null,
-      release_date: releaseDate || null,
-      year_released: releaseYear,
-      rating: isGames ? normalizeGameRating(adminForm.rating) : null,
-      players: isGames && adminForm.players ? Number(adminForm.players) : null,
-      cooperative: isGames ? adminForm.cooperative : null,
-      artist: isGames ? null : adminForm.artist.trim() || null,
-      publisher: isGames ? combineSelectionValues(publishers) : existingItem?.publisher ?? null,
-      format: existingItem?.format ?? null,
-      region: existingItem?.region ?? null,
-      cover_image: adminForm.cover_image ?? existingItem?.cover_image ?? null,
-      spine_image: isGames ? adminForm.spine_image ?? existingItem?.spine_image ?? null : existingItem?.spine_image ?? null,
-      disc_image: isGames ? adminForm.disc_image ?? existingItem?.disc_image ?? null : existingItem?.disc_image ?? null,
-      tags: existingItem?.tags ?? null,
-      notes: adminForm.notes.trim() || null,
-      star_rating: adminForm.starRating,
+      ...createMediaFormPayload(isGames ? 'games' : 'music', existingItem),
+      title: existingItem && adminForm.title === existingItem.title
+        ? existingItem.title : normalizedTitle || adminForm.title.trim(),
     };
 
     try {
@@ -5453,7 +6300,7 @@
   }
 
   function handleGlobalBootKeydown(event: KeyboardEvent) {
-    if (stage !== 'boot' || bootTextVisible) return;
+    if (event.defaultPrevented || stage !== 'boot' || bootTextVisible) return;
     if (isBootMuteKey(event)) {
       event.preventDefault();
       toggleBootMute();
@@ -5469,6 +6316,12 @@
   function handleGlobalEscapeKeydown(event: KeyboardEvent) {
     if (event.key !== 'Escape') return;
     if (isTransitioning) return;
+
+    if (fetchToolsOpen) {
+      event.preventDefault();
+      closeFetchToolsPopup();
+      return;
+    }
 
     if (launchboxArtPickerOpen) {
       event.preventDefault();
@@ -5519,29 +6372,33 @@
   }
 
   onMount(() => {
-    void (async () => {
     const savedToken = localStorage.getItem('ps2-admin-token');
     if (savedToken) {
       adminToken = savedToken;
     }
-      darkModeEnabled = localStorage.getItem(DARK_MODE_KEY) === 'true';
-      loadWishlistsFromStorage();
-      loadLocalStarRatingOverrides();
-      await loadSystemsFromAPI();
-      await loadGameWishlistFromServer();
+    darkModeEnabled = localStorage.getItem(DARK_MODE_KEY) === 'true';
+    loadWishlistsFromStorage();
+    void refreshLocalWishlist('console');
+    void refreshLocalWishlist('music');
+    loadLocalStarRatingOverrides();
+    history.replaceState(currentHistoryState(), '');
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('keydown', handleGlobalBootKeydown);
+    window.addEventListener('keydown', handleGlobalEscapeKeydown);
+    window.addEventListener('storage', handleGameWishlistStorage);
+    window.addEventListener('storage', handleLocalWishlistStorage);
+    void queueBootStart();
 
-      await loadAllMedia();
-      history.replaceState(currentHistoryState(), '');
-      window.addEventListener('popstate', handlePopState);
-      window.addEventListener('keydown', handleGlobalBootKeydown);
-      window.addEventListener('keydown', handleGlobalEscapeKeydown);
-      void queueBootStart();
-    })();
+    void loadAllMedia();
+    void loadSystemsFromAPI();
+    void loadGameWishlistFromServer().then(() => syncGameWishlistToServer());
 
     return () => {
       window.removeEventListener('popstate', handlePopState);
       window.removeEventListener('keydown', handleGlobalBootKeydown);
       window.removeEventListener('keydown', handleGlobalEscapeKeydown);
+      window.removeEventListener('storage', handleGameWishlistStorage);
+      window.removeEventListener('storage', handleLocalWishlistStorage);
       clearBootRescueTimer();
       clearBootPlaybackRetry();
       clearBootHardFailTimer();
@@ -5619,7 +6476,7 @@
         toggleBootMute();
         return;
       }
-      if (event.code === 'Space' || event.key === ' ' || event.key === 'Spacebar') {
+      if (!bootTextVisible && isBootSpaceKey(event)) {
         event.preventDefault();
         skipBootIntro();
       }
@@ -5759,7 +6616,7 @@
               class="wishlist-toggle wishlist-toggle--library wishlist-toggle--library-header"
               class:is-active={libraryView === 'wishlist'}
               on:click={toggleWishlistView}
-              aria-label={wishlistIconLabel()}
+              aria-label={wishlistIconLabel(stage, libraryView, category)}
               transition:fade={{ duration: 320, easing: cubicOut }}
             >
               <span class="wishlist-toggle-toprow">
@@ -5781,7 +6638,7 @@
               data-hover-label="WISH LIST"
               class:is-active={libraryView === 'wishlist'}
               on:click={toggleWishlistView}
-              aria-label={wishlistIconLabel()}
+              aria-label={wishlistIconLabel(stage, libraryView, category)}
               transition:fade={{ duration: 320, easing: cubicOut }}
             >
               <span class="wishlist-toggle-toprow">
@@ -5808,6 +6665,9 @@
                 </svg>
               </span>
             </button>
+            {#if libraryView === 'owned' && allMediaLoadState === 'error'}
+              <button type="button" class="console-retry" aria-label="Retry collection overview" on:click={loadAllMedia}>Retry</button>
+            {/if}
             <span class="toolbar-divider" aria-hidden="true">|</span>
             <button
               type="button"
@@ -5856,6 +6716,12 @@
             </div>
           </div>
         </div>
+        {#if libraryView === 'owned' && systemLoadState === 'error'}
+          <div class="console-systems-alert" role="alert">
+            Systems could not be loaded. The displayed list may be outdated.
+            <button type="button" class="console-retry" on:click={loadSystemsFromAPI}>Retry systems</button>
+          </div>
+        {/if}
         <div class="console-grid">
           {#each consolePageItems as console, index}
             <button
@@ -5903,199 +6769,192 @@
         <div class="library-hud">
           <div class="library-hud-left">
             <img src={SITE_LOGO_SRC} alt="The Avenoir Collection" class="site-brand-logo site-brand-logo--header" draggable="false" />
-            {#if stage !== 'console'}
-              <span class="wishlist-context-copy">{wishlistToggleContextLabel}</span>
-            {/if}
-            {#if stage !== 'console'}
-              <button
-                type="button"
-                class="wishlist-toggle wishlist-toggle--library wishlist-toggle--library-header"
-                class:is-active={libraryView === 'wishlist'}
-                on:click={toggleWishlistView}
-                aria-label={wishlistIconLabel()}
-                transition:fade={{ duration: 320, easing: cubicOut }}
-              >
-                <span class="wishlist-toggle-toprow">
-                  <span class="wishlist-toggle-icon wishlist-toggle-icon--header" aria-hidden="true">
-                    <svg viewBox="0 0 24 24" aria-hidden="true">
-                      <path d="M6 6.75a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5Zm0 4.75a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5Zm0 4.75a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5Z M9.75 7.25h6.5v1.5h-6.5Zm0 5h6.5v1.5h-6.5Zm0 5h5v1.5h-5Z" fill="currentColor"></path>
-                      <path d="M18.15 4.7c-1.04 0-1.82.64-2.16 1.28-.34-.64-1.12-1.28-2.16-1.28-1.32 0-2.38 1.02-2.38 2.31 0 2.35 4.54 4.88 4.54 4.88s4.54-2.53 4.54-4.88c0-1.29-1.06-2.31-2.38-2.31Z" fill="currentColor"></path>
-                    </svg>
-                    <span class="wishlist-toggle-footer wishlist-toggle-footer--under-icon">WISH LIST</span>
-                  </span>
-                  <span class="wishlist-toggle-label">{wishlistToggleContextLabel}</span>
+            <span class="wishlist-context-copy">{wishlistToggleContextLabel}</span>
+            <button
+              type="button"
+              class="wishlist-toggle wishlist-toggle--library wishlist-toggle--library-header"
+              class:is-active={libraryView === 'wishlist'}
+              on:click={toggleWishlistView}
+              aria-label={wishlistIconLabel(stage, libraryView, category)}
+              transition:fade={{ duration: 320, easing: cubicOut }}
+            >
+              <span class="wishlist-toggle-toprow">
+                <span class="wishlist-toggle-icon wishlist-toggle-icon--header" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M6 6.75a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5Zm0 4.75a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5Zm0 4.75a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5Z M9.75 7.25h6.5v1.5h-6.5Zm0 5h6.5v1.5h-6.5Zm0 5h5v1.5h-5Z" fill="currentColor"></path>
+                    <path d="M18.15 4.7c-1.04 0-1.82.64-2.16 1.28-.34-.64-1.12-1.28-2.16-1.28-1.32 0-2.38 1.02-2.38 2.31 0 2.35 4.54 4.88 4.54 4.88s4.54-2.53 4.54-4.88c0-1.29-1.06-2.31-2.38-2.31Z" fill="currentColor"></path>
+                  </svg>
+                  <span class="wishlist-toggle-footer wishlist-toggle-footer--under-icon">WISH LIST</span>
                 </span>
-              </button>
-            {/if}
+                <span class="wishlist-toggle-label">{wishlistToggleContextLabel}</span>
+              </span>
+            </button>
           </div>
 
-          {#if stage !== 'console'}
-            <div class="library-toolbar" class:library-toolbar--music={category === 'Music'} transition:fade={{ duration: 320, easing: cubicOut }}>
-              <button
-                type="button"
-                class="wishlist-toggle wishlist-toggle--library wishlist-toggle--library-toolbar filter-icon-label-host"
-                data-hover-label="WISH LIST"
-                class:is-active={libraryView === 'wishlist'}
-                on:click={toggleWishlistView}
-                aria-label={wishlistIconLabel()}
-                transition:fade={{ duration: 320, easing: cubicOut }}
-              >
-                <span class="wishlist-toggle-toprow">
-                  <span class="wishlist-toggle-icon" aria-hidden="true">
-                    <svg viewBox="0 0 24 24" aria-hidden="true">
-                      <path d="M6 6.75a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5Zm0 4.75a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5Zm0 4.75a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5Z M9.75 7.25h6.5v1.5h-6.5Zm0 5h6.5v1.5h-6.5Zm0 5h5v1.5h-5Z" fill="currentColor"></path>
-                      <path d="M18.15 4.7c-1.04 0-1.82.64-2.16 1.28-.34-.64-1.12-1.28-2.16-1.28-1.32 0-2.38 1.02-2.38 2.31 0 2.35 4.54 4.88 4.54 4.88s4.54-2.53 4.54-4.88c0-1.29-1.06-2.31-2.38-2.31Z" fill="currentColor"></path>
-                    </svg>
-                  </span>
-                  <span class="wishlist-toggle-label">{wishlistToggleContextLabel}</span>
+          <div class="library-toolbar" class:library-toolbar--music={category === 'Music'} transition:fade={{ duration: 320, easing: cubicOut }}>
+            <button
+              type="button"
+              class="wishlist-toggle wishlist-toggle--library wishlist-toggle--library-toolbar filter-icon-label-host"
+              data-hover-label="WISH LIST"
+              class:is-active={libraryView === 'wishlist'}
+              on:click={toggleWishlistView}
+              aria-label={wishlistIconLabel(stage, libraryView, category)}
+              transition:fade={{ duration: 320, easing: cubicOut }}
+            >
+              <span class="wishlist-toggle-toprow">
+                <span class="wishlist-toggle-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M6 6.75a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5Zm0 4.75a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5Zm0 4.75a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5Z M9.75 7.25h6.5v1.5h-6.5Zm0 5h6.5v1.5h-6.5Zm0 5h5v1.5h-5Z" fill="currentColor"></path>
+                    <path d="M18.15 4.7c-1.04 0-1.82.64-2.16 1.28-.34-.64-1.12-1.28-2.16-1.28-1.32 0-2.38 1.02-2.38 2.31 0 2.35 4.54 4.88 4.54 4.88s4.54-2.53 4.54-4.88c0-1.29-1.06-2.31-2.38-2.31Z" fill="currentColor"></path>
+                  </svg>
                 </span>
-                <span class="wishlist-toggle-footer">WISH LIST</span>
-              </button>
-              <span class="toolbar-divider toolbar-divider--wishlist" aria-hidden="true">|</span>
-              {#if category === 'Games'}
-                <div class="players-filter">
-                  <button
-                    type="button"
-                    class="players-filter-btn filter-icon-label-host"
-                    data-hover-label="PLAYERS"
-                    class:is-active={libraryPlayersFilter !== null}
-                    on:click={() => { playersDropdownOpen = !playersDropdownOpen; starDropdownOpen = false; }}
-                    aria-label="Filter by player count"
-                  >
-                    <span class="players-filter-inner">
-                      <img src="/controller-icon.svg" alt="" class="controller-icon" aria-hidden="true" />
-                      {#if libraryPlayersFilter !== null}
-                        <span class="players-filter-num">{libraryPlayersFilter}+</span>
-                      {/if}
-                      <span class="players-filter-caret">▾</span>
-                    </span>
-                  </button>
-                  {#if playersDropdownOpen}
-                    <button class="players-dropdown-backdrop" type="button" tabindex="-1" on:click={() => (playersDropdownOpen = false)} aria-label="Close player filter"></button>
-                    <div class="players-dropdown" role="menu">
-                      <button
-                        type="button"
-                        class:selected={libraryPlayersFilter === null}
-                        on:click={() => { libraryPlayersFilter = null; playersDropdownOpen = false; page = 0; }}
-                        role="menuitem"
-                      >All</button>
-                      {#each availablePlayerCounts as count}
-                        <button
-                          type="button"
-                          class:selected={libraryPlayersFilter === count}
-                          on:click={() => { libraryPlayersFilter = count; playersDropdownOpen = false; page = 0; }}
-                          role="menuitem"
-                        >{count}+ players</button>
-                      {/each}
-                    </div>
-                  {/if}
-                </div>
-                <span class="toolbar-divider" aria-hidden="true">|</span>
-              {/if}
-              <div class="star-filter">
+                <span class="wishlist-toggle-label">{wishlistToggleContextLabel}</span>
+              </span>
+              <span class="wishlist-toggle-footer">WISH LIST</span>
+            </button>
+            <span class="toolbar-divider toolbar-divider--wishlist" aria-hidden="true">|</span>
+            {#if category === 'Games'}
+              <div class="players-filter">
                 <button
                   type="button"
-                  class="star-filter-btn filter-icon-label-host"
-                  data-hover-label="STAR RATING"
-                  class:is-active={libraryStarFilter !== null}
-                  on:click={() => { starDropdownOpen = !starDropdownOpen; playersDropdownOpen = false; }}
-                  aria-label="Filter by star rating"
+                  class="players-filter-btn filter-icon-label-host"
+                  data-hover-label="PLAYERS"
+                  class:is-active={libraryPlayersFilter !== null}
+                  on:click={() => { playersDropdownOpen = !playersDropdownOpen; starDropdownOpen = false; }}
+                  aria-label="Filter by player count"
                 >
-                  <span class="star-filter-inner">
-                    {#if libraryStarFilter !== null}
-                      <span class="star-filter-num">{libraryStarFilter}+</span>
+                  <span class="players-filter-inner">
+                    <img src="/controller-icon.svg" alt="" class="controller-icon" aria-hidden="true" />
+                    {#if libraryPlayersFilter !== null}
+                      <span class="players-filter-num">{libraryPlayersFilter}+</span>
                     {/if}
-                    <span class="star-filter-icon">★</span>
                     <span class="players-filter-caret">▾</span>
                   </span>
                 </button>
-                {#if starDropdownOpen}
-                  <button class="players-dropdown-backdrop" type="button" tabindex="-1" on:click={() => (starDropdownOpen = false)} aria-label="Close star filter"></button>
-                  <div class="players-dropdown star-dropdown" role="menu">
+                {#if playersDropdownOpen}
+                  <button class="players-dropdown-backdrop" type="button" tabindex="-1" on:click={() => (playersDropdownOpen = false)} aria-label="Close player filter"></button>
+                  <div class="players-dropdown" role="menu">
                     <button
                       type="button"
-                      class:selected={libraryStarFilter === null}
-                      on:click={() => { libraryStarFilter = null; starDropdownOpen = false; page = 0; }}
+                      class:selected={libraryPlayersFilter === null}
+                      on:click={() => { libraryPlayersFilter = null; playersDropdownOpen = false; page = 0; }}
                       role="menuitem"
-                    >All Ratings</button>
-                    {#each [1, 2, 3, 4, 5] as n}
+                    >All</button>
+                    {#each availablePlayerCounts as count}
                       <button
                         type="button"
-                        class:selected={libraryStarFilter === n}
-                        on:click={() => { libraryStarFilter = n; starDropdownOpen = false; page = 0; }}
+                        class:selected={libraryPlayersFilter === count}
+                        on:click={() => { libraryPlayersFilter = count; playersDropdownOpen = false; page = 0; }}
                         role="menuitem"
-                      >{n}★+</button>
+                      >{count}+ players</button>
                     {/each}
                   </div>
                 {/if}
               </div>
               <span class="toolbar-divider" aria-hidden="true">|</span>
-              <div class="library-search-shell" class:is-open={librarySearchOpen}>
-                <button
-                  type="button"
-                  class="library-search-toggle filter-icon-label-host"
-                  data-hover-label="SEARCH"
-                  on:click={toggleLibrarySearch}
-                  aria-label="Toggle search"
-                >
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <circle cx="11" cy="11" r="6" fill="none" stroke="currentColor" stroke-width="2"></circle>
-                    <line x1="15.5" y1="15.5" x2="21" y2="21" stroke="currentColor" stroke-width="2" stroke-linecap="round"></line>
-                  </svg>
-                </button>
-                <input
-                  bind:this={librarySearchInput}
-                  type="search"
-                  class="library-search"
-                  class:is-open={librarySearchOpen}
-                  placeholder="Search title, genre, year..."
-                  bind:value={librarySearch}
-                  on:input={() => (page = 0)}
-                  on:blur={collapseSearchIfEmpty}
-                  on:keydown={(event) => {
-                    if (event.key === 'Escape') {
-                      if (!librarySearch.trim()) librarySearchOpen = false;
-                      playersDropdownOpen = false;
-                      starDropdownOpen = false;
-                    }
-                  }}
-                  autocomplete="off"
-                  spellcheck="false"
-                />
-              </div>
-              <span class="toolbar-divider" aria-hidden="true">|</span>
+            {/if}
+            <div class="star-filter">
               <button
                 type="button"
-                class="collection-total-icon filter-icon-label-host"
-                data-hover-label={libraryCostLabel}
-                aria-label={libraryCostLabel}
+                class="star-filter-btn filter-icon-label-host"
+                data-hover-label="STAR RATING"
+                class:is-active={libraryStarFilter !== null}
+                on:click={() => { starDropdownOpen = !starDropdownOpen; playersDropdownOpen = false; }}
+                aria-label="Filter by star rating"
               >
-                <span class="collection-total-icon-inner" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M12.04 3.2c2.57 0 4.48 1.1 5.6 2.88l-2.05 1.23c-.65-1.08-1.84-1.76-3.55-1.76-1.8 0-2.94.73-2.94 1.9 0 1.04.93 1.62 2.85 1.97l1.51.27c3.11.56 4.9 1.9 4.9 4.49 0 2.97-2.46 4.88-6.2 5.07v1.65h-2.17v-1.7c-2.76-.28-4.87-1.51-6.01-3.43l2.1-1.31c.7 1.29 2.16 2.29 4.17 2.29 2.1 0 3.44-.83 3.44-2.16 0-1.09-.88-1.75-2.82-2.11l-1.5-.27c-3.02-.55-4.93-1.9-4.93-4.39 0-2.72 2.15-4.58 5.55-4.87V3.2h2.17v1.43Z" fill="currentColor"></path>
-                  </svg>
+                <span class="star-filter-inner">
+                  {#if libraryStarFilter !== null}
+                    <span class="star-filter-num">{libraryStarFilter}+</span>
+                  {/if}
+                  <span class="star-filter-icon">★</span>
+                  <span class="players-filter-caret">▾</span>
                 </span>
               </button>
-              <span class="toolbar-divider" aria-hidden="true">|</span>
-              <button
-                type="button"
-                class="dark-mode-toggle filter-icon-label-host"
-                data-hover-label="DARK MODE"
-                class:is-active={darkModeEnabled}
-                on:click={toggleDarkMode}
-                aria-label={darkModeToggleLabel()}
-              >
-                <span class="dark-mode-toggle-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M12 3.4a.8.8 0 0 1 .8.8v1.65a.8.8 0 1 1-1.6 0V4.2a.8.8 0 0 1 .8-.8Zm0 14.75a.8.8 0 0 1 .8.8v1.65a.8.8 0 1 1-1.6 0V18.95a.8.8 0 0 1 .8-.8ZM5.82 6.95a.8.8 0 0 1 1.13 0l1.17 1.17a.8.8 0 1 1-1.13 1.13L5.82 8.08a.8.8 0 0 1 0-1.13Zm10.06 10.06a.8.8 0 0 1 1.13 0l1.17 1.17a.8.8 0 0 1-1.13 1.13l-1.17-1.17a.8.8 0 0 1 0-1.13ZM3.4 12a.8.8 0 0 1 .8-.8h1.65a.8.8 0 1 1 0 1.6H4.2a.8.8 0 0 1-.8-.8Zm14.75 0a.8.8 0 0 1 .8-.8h1.65a.8.8 0 1 1 0 1.6h-1.65a.8.8 0 0 1-.8-.8ZM6.95 18.18a.8.8 0 0 1 0-1.13l1.17-1.17a.8.8 0 0 1 1.13 1.13l-1.17 1.17a.8.8 0 0 1-1.13 0Zm10.06-10.06a.8.8 0 0 1 0-1.13l1.17-1.17a.8.8 0 1 1 1.13 1.13l-1.17 1.17a.8.8 0 0 1-1.13 0Z" fill="currentColor"></path>
-                    <path d="M12 7.05a4.95 4.95 0 1 0 0 9.9 4.95 4.95 0 0 0 0-9.9Zm0 1.6a3.35 3.35 0 0 1 0 6.7 3.35 3.35 0 0 1 0-6.7Z" fill="currentColor"></path>
-                  </svg>
-                </span>
-              </button>
+              {#if starDropdownOpen}
+                <button class="players-dropdown-backdrop" type="button" tabindex="-1" on:click={() => (starDropdownOpen = false)} aria-label="Close star filter"></button>
+                <div class="players-dropdown star-dropdown" role="menu">
+                  <button
+                    type="button"
+                    class:selected={libraryStarFilter === null}
+                    on:click={() => { libraryStarFilter = null; starDropdownOpen = false; page = 0; }}
+                    role="menuitem"
+                  >All Ratings</button>
+                  {#each [1, 2, 3, 4, 5] as n}
+                    <button
+                      type="button"
+                      class:selected={libraryStarFilter === n}
+                      on:click={() => { libraryStarFilter = n; starDropdownOpen = false; page = 0; }}
+                      role="menuitem"
+                    >{n}★+</button>
+                  {/each}
+                </div>
+              {/if}
             </div>
-          {/if}
-
-          {#if stage !== 'console' && category === 'Games' && selectedLibraryConsole?.logoImage}
+            <span class="toolbar-divider" aria-hidden="true">|</span>
+            <div class="library-search-shell" class:is-open={librarySearchOpen}>
+              <button
+                type="button"
+                class="library-search-toggle filter-icon-label-host"
+                data-hover-label="SEARCH"
+                on:click={toggleLibrarySearch}
+                aria-label="Toggle search"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="11" cy="11" r="6" fill="none" stroke="currentColor" stroke-width="2"></circle>
+                  <line x1="15.5" y1="15.5" x2="21" y2="21" stroke="currentColor" stroke-width="2" stroke-linecap="round"></line>
+                </svg>
+              </button>
+              <input
+                bind:this={librarySearchInput}
+                type="search"
+                class="library-search"
+                class:is-open={librarySearchOpen}
+                placeholder="Search title, genre, year..."
+                bind:value={librarySearch}
+                on:input={() => (page = 0)}
+                on:blur={collapseSearchIfEmpty}
+                on:keydown={(event) => {
+                  if (event.key === 'Escape') {
+                    if (!librarySearch.trim()) librarySearchOpen = false;
+                    playersDropdownOpen = false;
+                    starDropdownOpen = false;
+                  }
+                }}
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </div>
+            <span class="toolbar-divider" aria-hidden="true">|</span>
+            <button
+              type="button"
+              class="collection-total-icon filter-icon-label-host"
+              data-hover-label={libraryCostLabel}
+              aria-label={libraryCostLabel}
+            >
+              <span class="collection-total-icon-inner" aria-hidden="true">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12.04 3.2c2.57 0 4.48 1.1 5.6 2.88l-2.05 1.23c-.65-1.08-1.84-1.76-3.55-1.76-1.8 0-2.94.73-2.94 1.9 0 1.04.93 1.62 2.85 1.97l1.51.27c3.11.56 4.9 1.9 4.9 4.49 0 2.97-2.46 4.88-6.2 5.07v1.65h-2.17v-1.7c-2.76-.28-4.87-1.51-6.01-3.43l2.1-1.31c.7 1.29 2.16 2.29 4.17 2.29 2.1 0 3.44-.83 3.44-2.16 0-1.09-.88-1.75-2.82-2.11l-1.5-.27c-3.02-.55-4.93-1.9-4.93-4.39 0-2.72 2.15-4.58 5.55-4.87V3.2h2.17v1.43Z" fill="currentColor"></path>
+                </svg>
+              </span>
+            </button>
+            <span class="toolbar-divider" aria-hidden="true">|</span>
+            <button
+              type="button"
+              class="dark-mode-toggle filter-icon-label-host"
+              data-hover-label="DARK MODE"
+              class:is-active={darkModeEnabled}
+              on:click={toggleDarkMode}
+              aria-label={darkModeToggleLabel()}
+            >
+              <span class="dark-mode-toggle-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 3.4a.8.8 0 0 1 .8.8v1.65a.8.8 0 1 1-1.6 0V4.2a.8.8 0 0 1 .8-.8Zm0 14.75a.8.8 0 0 1 .8.8v1.65a.8.8 0 1 1-1.6 0V18.95a.8.8 0 0 1 .8-.8ZM5.82 6.95a.8.8 0 0 1 1.13 0l1.17 1.17a.8.8 0 1 1-1.13 1.13L5.82 8.08a.8.8 0 0 1 0-1.13Zm10.06 10.06a.8.8 0 0 1 1.13 0l1.17 1.17a.8.8 0 0 1-1.13 1.13l-1.17-1.17a.8.8 0 0 1 0-1.13ZM3.4 12a.8.8 0 0 1 .8-.8h1.65a.8.8 0 1 1 0 1.6H4.2a.8.8 0 0 1-.8-.8Zm14.75 0a.8.8 0 0 1 .8-.8h1.65a.8.8 0 1 1 0 1.6h-1.65a.8.8 0 0 1-.8-.8ZM6.95 18.18a.8.8 0 0 1 0-1.13l1.17-1.17a.8.8 0 0 1 1.13 1.13l-1.17 1.17a.8.8 0 0 1-1.13 0Zm10.06-10.06a.8.8 0 0 1 0-1.13l1.17-1.17a.8.8 0 1 1 1.13 1.13l-1.17 1.17a.8.8 0 0 1-1.13 0Z" fill="currentColor"></path>
+                  <path d="M12 7.05a4.95 4.95 0 1 0 0 9.9 4.95 4.95 0 0 0 0-9.9Zm0 1.6a3.35 3.35 0 0 1 0 6.7 3.35 3.35 0 0 1 0-6.7Z" fill="currentColor"></path>
+                </svg>
+              </span>
+            </button>
+          </div>
+          {#if category === 'Games' && selectedLibraryConsole?.logoImage}
             <div class="library-hud-right console-header-right">
               <div class="console-hover-meta">
                 <img src={selectedLibraryConsole.logoImage} alt={selectedLibraryConsole.name} class="console-header-logo" draggable="false" />
@@ -6113,7 +6972,16 @@
 
         <div class="library-grid">
           {#key libraryGridKey}
-            {#if showEmptyGamesState}
+            {#if libraryLoading}
+              <div class="library-empty-state" role="status">
+                <p class="library-empty-text">Loading library...</p>
+              </div>
+            {:else if libraryLoadError}
+              <div class="library-empty-state">
+                <p class="library-empty-text" role="alert">{libraryLoadError}</p>
+                <button type="button" class="library-retry" on:click={() => loadMedia()}>Retry</button>
+              </div>
+            {:else if showEmptyGamesState}
               <div class="library-empty-state" aria-live="polite">
                 <div class="memory-card-wrap" aria-hidden="true">
                   <img src="/memory-card-logo.svg" alt="" class="memory-card-logo" draggable="false" />
@@ -6539,16 +7407,16 @@
                   type="button"
                   class="details-save-rating"
                   on:click={saveDetailRatingChanges}
-                  disabled={detailRatingSaving}
+                  disabled={detailRatingSaving || (detailIsWishlist && adminBusy)}
                   transition:fade={{ duration: 240 }}
                 >{detailRatingSaving ? 'Saving...' : 'Save Changes'}</button>
               {/if}
               {#if isAdmin}
                 <div class="details-admin-actions">
                   {#if detailIsWishlist && selectedWishlistItem}
-                    <button type="button" on:click={() => selectedWishlistItem && addWishlistMediaToLibrary(selectedWishlistItem)}>Add to Library</button>
-                    <button type="button" on:click={() => selectedWishlistItem && startEditWishlistMedia(selectedWishlistItem)}>Edit</button>
-                    <button type="button" class="danger" on:click={() => selectedWishlistItem && deleteWishlistSelection(selectedWishlistItem.wishlistKind, selectedWishlistItem.wishlistId)}>Delete</button>
+                    <button type="button" disabled={adminBusy || bulkAddWishlistBusy || completedWishlistTransfers.has(`${selectedWishlistItem.wishlistKind}:${selectedWishlistItem.wishlistId}`)} on:click={() => selectedWishlistItem && addWishlistMediaToLibrary(selectedWishlistItem)}>Add to Library</button>
+                    <button type="button" disabled={adminBusy} on:click={() => selectedWishlistItem && startEditWishlistMedia(selectedWishlistItem)}>Edit</button>
+                    <button type="button" class="danger" disabled={adminBusy} on:click={() => selectedWishlistItem && deleteWishlistSelection(selectedWishlistItem.wishlistKind, selectedWishlistItem.wishlistId, selectedWishlistItem)}>Delete</button>
                   {:else}
                     <button type="button" on:click={() => openEditConfirm(detailItem, true)}>Edit</button>
                     <button type="button" class="danger" on:click={() => openDeleteConfirm(detailItem)}>Delete</button>
@@ -6557,6 +7425,11 @@
               {/if}
             </div>
           </div>
+          {#if selectedWishlistItem && wishlistTransferError?.kind === selectedWishlistItem.wishlistKind && wishlistTransferError.wishlistId === selectedWishlistItem.wishlistId}
+            <p class="admin-error" role="alert">{wishlistTransferError.message}</p>
+          {:else if isAdmin && selectedWishlistItem && completedWishlistTransfers.has(`${selectedWishlistItem.wishlistKind}:${selectedWishlistItem.wishlistId}`)}
+            <p class="admin-error" role="status">Already added in this tab. Review the library before retrying.</p>
+          {/if}
         </div>
       </section>
     {/if}
@@ -6586,19 +7459,24 @@
           <div class="details-actions">
             {#if isAdmin}
               <div class="details-admin-actions">
-                <button type="button" on:click={() => selectedWishlistConsole && addWishlistConsoleToLibrary(selectedWishlistConsole)}>Add to Library</button>
-                <button type="button" on:click={() => selectedWishlistConsole && startEditWishlistConsole(selectedWishlistConsole)}>Edit</button>
-                <button type="button" class="danger" on:click={() => selectedWishlistConsole && deleteWishlistSelection('console', selectedWishlistConsole.wishlistId)}>Delete</button>
+                <button type="button" disabled={adminBusy || bulkAddWishlistBusy || completedWishlistTransfers.has(`console:${selectedWishlistConsole.wishlistId}`)} on:click={() => selectedWishlistConsole && addWishlistConsoleToLibrary(selectedWishlistConsole)}>Add to Library</button>
+                <button type="button" disabled={adminBusy} on:click={() => selectedWishlistConsole && startEditWishlistConsole(selectedWishlistConsole)}>Edit</button>
+                <button type="button" class="danger" disabled={adminBusy} on:click={() => selectedWishlistConsole && deleteWishlistSelection('console', selectedWishlistConsole.wishlistId, selectedWishlistConsole)}>Delete</button>
               </div>
             {/if}
           </div>
+          {#if wishlistTransferError?.kind === 'console' && wishlistTransferError.wishlistId === selectedWishlistConsole.wishlistId}
+            <p class="admin-error" role="alert">{wishlistTransferError.message}</p>
+          {:else if isAdmin && completedWishlistTransfers.has(`console:${selectedWishlistConsole.wishlistId}`)}
+            <p class="admin-error" role="status">Already added in this tab. Review the library before retrying.</p>
+          {/if}
         </div>
       </section>
     {/if}
 
     {#if launchboxArtPickerOpen}
-      <div class="launchbox-art-picker-overlay" role="dialog" aria-modal="true" aria-labelledby="launchbox-art-picker-title" transition:popupOverlayTransition>
-        <button type="button" class="launchbox-art-picker-backdrop" aria-label="Close art selector" on:click={closeLaunchboxArtPicker}></button>
+      <div class="launchbox-art-picker-overlay" role="dialog" aria-modal="true" aria-labelledby="launchbox-art-picker-title" tabindex="-1" use:modalFocus transition:popupOverlayTransition>
+        <button type="button" class="launchbox-art-picker-backdrop" tabindex="-1" aria-hidden="true" aria-label="Close art selector" on:click={closeLaunchboxArtPicker}></button>
         <div class="launchbox-art-picker-panel" transition:popupPanelTransition>
           <button type="button" class="popup-close" aria-label="Close art selector" on:click={closeLaunchboxArtPicker}>×</button>
           <div class="launchbox-art-picker-header">
@@ -6672,18 +7550,20 @@
     {/if}
 
     {#if confirmOpen && (confirmItem || confirmSystem)}
-      <div class="confirm-overlay" role="dialog" aria-modal="true" aria-labelledby="confirm-title" transition:popupOverlayTransition>
-        <button type="button" class="confirm-backdrop" aria-label="Close confirmation" on:click={closeConfirm}></button>
+      <div class="confirm-overlay" role="dialog" aria-modal="true" aria-labelledby="confirm-title" tabindex="-1" use:modalFocus transition:popupOverlayTransition>
+        <button type="button" class="confirm-backdrop" tabindex="-1" aria-hidden="true" aria-label="Close confirmation" on:click={closeConfirm}></button>
         <div class="confirm-panel" transition:popupPanelTransition>
           <button type="button" class="popup-close" aria-label="Close confirmation" on:click={closeConfirm}>×</button>
           <h3 id="confirm-title">{confirmMode === 'delete-system' ? 'Delete System?' : confirmMode === 'delete' ? 'Delete Item?' : 'Edit Item?'}</h3>
           <p>
             {#if confirmMode === 'delete-system'}
-              Delete "{confirmSystem?.name}" from the system manager? This cannot be undone.
-            {:else if confirmMode === 'delete'}
-              Delete "{confirmItem.title}" from the library? This cannot be undone.
-            {:else}
-              Open "{confirmItem.title}" in the editor?
+              Delete "{confirmSystem?.name}" from the system manager? Its games and wish-list entries will remain stored but won't appear in the console view until a system with the same name is added again. The system's customizations won't be restored.
+            {:else if confirmItem}
+              {#if confirmMode === 'delete'}
+                Delete "{confirmItem.title}" from the library? This cannot be undone.
+              {:else}
+                Open "{confirmItem.title}" in the editor?
+              {/if}
             {/if}
           </p>
           <div class="confirm-actions">
@@ -6702,6 +7582,13 @@
 
     <button type="button" class="admin-launch" on:click={toggleAdminPanel}>{adminOpen ? 'Close' : 'Admin'}</button>
 
+    {#if !adminOpen && (gameWishlistStorageError || gameWishlistLoadError || gameWishlistSyncError || gameWishlistConflicts.length || localWishlistConflicts.length || Object.keys(unreadableWishlistStorage).length || Object.keys(localWishlistStorageErrors).length)}
+      <div class="wishlist-sync-banner" role="status">
+        <span>{localWishlistConflicts.length || Object.keys(unreadableWishlistStorage).length || Object.keys(localWishlistStorageErrors).length ? 'Wish list needs attention.' : 'Game wish list needs attention.'}</span>
+        <button type="button" on:click={() => (adminOpen = true)}>Review</button>
+      </div>
+    {/if}
+
     {#if isAdmin}
       <div class="admin-toolbar">
         {#if stage === 'console'}
@@ -6714,12 +7601,73 @@
     {/if}
 
     {#if adminOpen}
-  <div class="admin-overlay" role="dialog" aria-modal="true" transition:popupOverlayTransition>
-    <button type="button" class="admin-backdrop" aria-label="Close admin panel" on:click={() => (adminOpen = false)}></button>
+  <div class="admin-overlay" role="dialog" aria-modal="true" aria-labelledby="admin-title" tabindex="-1" use:modalFocus transition:popupOverlayTransition>
+    <button type="button" class="admin-backdrop" tabindex="-1" aria-hidden="true" aria-label="Close admin panel" on:click={() => (adminOpen = false)}></button>
     <div class="admin-panel" transition:popupPanelTransition>
+      {#if gameWishlistStorageError || gameWishlistLoadError || gameWishlistSyncError || gameWishlistConflicts.length || localWishlistConflicts.length || Object.keys(unreadableWishlistStorage).length || Object.keys(localWishlistStorageErrors).length}
+        <div class="wishlist-sync-alert" role="alert">
+          {#each WISHLIST_KINDS as kind}
+            {#if unreadableWishlistStorage[kind]}
+              <p>{unreadableWishlistStorage[kind]}</p>
+            {/if}
+          {/each}
+          {#each LOCAL_WISHLIST_KINDS as kind}
+            {#if localWishlistStorageErrors[kind] && !unreadableWishlistStorage[kind]}
+              <p>{localWishlistStorageErrors[kind]}</p>
+              <button type="button" on:click={() => refreshLocalWishlist(kind)}>Retry {kind} wish list storage</button>
+            {/if}
+          {/each}
+          {#each localWishlistConflicts as entry (entry.conflict.id)}
+            <div class="wishlist-sync-conflict">
+              <p>{entry.kind === 'console' ? 'Console' : 'Music'} wish list conflict: {entry.conflict.wishlistId}</p>
+              <details>
+                <summary>Compare proposed and current versions</summary>
+                <strong>Proposed change</strong>
+                <pre>{JSON.stringify(entry.conflict.proposed, null, 2)}</pre>
+                <strong>Current version</strong>
+                <pre>{JSON.stringify(entry.conflict.current, null, 2)}</pre>
+                <strong>Original version</strong>
+                <pre>{JSON.stringify(entry.conflict.base, null, 2)}</pre>
+              </details>
+              <button type="button" on:click={() => resolveLocalWishlistConflict(entry.kind, entry.conflict.id, true)}>Keep proposed change</button>
+              <button type="button" on:click={() => resolveLocalWishlistConflict(entry.kind, entry.conflict.id, false)}>Keep current version</button>
+            </div>
+          {/each}
+          {#if gameWishlistStorageError}
+            <p>{gameWishlistStorageError}</p>
+            {#if !unreadableWishlistStorage.games}
+              <button type="button" on:click={retryGameWishlistStorage}>Retry saving locally</button>
+            {/if}
+          {/if}
+          {#if gameWishlistLoadError}
+            <p>{gameWishlistLoadError}</p>
+            <button type="button" on:click={loadGameWishlistFromServer}>Retry loading wish list</button>
+          {/if}
+          {#if gameWishlistSyncError}
+            <p>{gameWishlistSyncError}</p>
+            {#if isAdmin}
+              <button type="button" disabled={gameWishlistSyncing} on:click={syncGameWishlistToServer}>Retry wish list sync</button>
+            {/if}
+          {/if}
+          {#each gameWishlistConflicts as conflict (conflict.key)}
+            <div class="wishlist-sync-conflict">
+              <p>Game wish list conflict: {conflict.change.item?.title ?? conflict.change.base?.title ?? conflict.change.wishlistId}</p>
+              <details>
+                <summary>Compare local and server versions</summary>
+                <strong>Local change</strong>
+                <pre>{JSON.stringify(conflict.change.item, null, 2)}</pre>
+                <strong>Server version</strong>
+                <pre>{JSON.stringify(conflict.current, null, 2)}</pre>
+              </details>
+              <button type="button" on:click={() => resolveGameWishlistConflict(conflict, true)}>Keep local change</button>
+              <button type="button" on:click={() => resolveGameWishlistConflict(conflict, false)}>Use server version</button>
+            </div>
+          {/each}
+        </div>
+      {/if}
       {#if !isAdmin}
         <div class="admin-header">
-          <h2>Admin Access</h2>
+          <h2 id="admin-title">Admin Access</h2>
           <button type="button" class="popup-close" aria-label="Close admin panel" on:click={() => (adminOpen = false)}>×</button>
         </div>
         <div class="admin-login">
@@ -6737,7 +7685,7 @@
         {#if adminMode === 'hub'}
           <!-- ADMIN HUB VIEW -->
           <div class="admin-header">
-            <h2>Admin Hub</h2>
+            <h2 id="admin-title">Admin Hub</h2>
             <button type="button" class="popup-close" aria-label="Close admin panel" on:click={() => (adminOpen = false)}>×</button>
           </div>
           
@@ -6776,7 +7724,7 @@
           <!-- SYSTEMS MANAGER VIEW -->
           <div class="admin-header">
             <button type="button" class="ghost back-to-hub" on:click={backToAdminHub}>← Hub</button>
-            <h2>System Manager</h2>
+            <h2 id="admin-title">System Manager</h2>
             <button type="button" class="popup-close" aria-label="Close admin panel" on:click={() => (adminOpen = false)}>×</button>
           </div>
 
@@ -6804,7 +7752,7 @@
                     <div class="file-input-group file-input-group--logo">
                       <input id="new-system-logo" type="file" accept="image/*" on:change={(e) => handleLogoUpload(e, true)} />
                       <span class="file-input-group-divider" aria-hidden="true"><span>or</span></span>
-                      <input type="text" bind:value={newSystemIcon} placeholder="Image URL (optional)" />
+                      <input type="text" bind:value={newSystemIcon} aria-label="New system logo image URL" placeholder="Image URL (optional)" />
                     </div>
                     <div class="system-logo-controls">
                       <button
@@ -6825,12 +7773,31 @@
                       </div>
                     {/if}
                   </div>
-                  <button type="button" on:click={addSystem} class="add-button">Add System</button>
+                  <button type="button" on:click={addSystem} disabled={systemLoadState !== 'ready'} class="add-button">Add System</button>
                 </div>
               </div>
 
+              {#if systemLoadState === 'error'}
+                <div class="admin-error" role="alert">
+                  Systems could not be loaded. The displayed list may be outdated; changes are blocked.
+                  <button type="button" on:click={loadSystemsFromAPI}>Retry systems</button>
+                </div>
+              {:else if systemLoadState === 'loading'}
+                <p role="status">Loading systems...</p>
+              {/if}
               {#if systemError}
                 <p class="admin-error">{systemError}</p>
+              {/if}
+              {#if systemLoadState === 'ready' && unmatchedGamePlatforms.length}
+                <details class="unmatched-platforms">
+                  <summary>Unmatched game platforms ({unmatchedGamePlatforms.length})</summary>
+                  <p>These loaded games do not appear in a console view because their platform does not exactly match a system name. Edit their platforms in Library Manager or Wish List Manager, or re-add the matching system.</p>
+                  <ul>
+                    {#each unmatchedGamePlatforms as entry}
+                      <li><code>{entry.platform === null ? '(no platform)' : JSON.stringify(entry.platform)}</code>: {entry.owned} owned, {entry.wanted} wish list</li>
+                    {/each}
+                  </ul>
+                </details>
               {/if}
 
               <div class="systems-list" role="list">
@@ -6838,7 +7805,7 @@
                   <div
                     class="systems-row"
                     role="listitem"
-                    draggable="true"
+                    draggable={systemLoadState === 'ready'}
                     on:dragstart={(e) => handleSystemDragStart(e, system.id)}
                     on:dragover={handleSystemDragOver}
                     on:drop={(e) => handleSystemDrop(e, system.id)}
@@ -6869,8 +7836,8 @@
                       </div>
                     </div>
                     <div class="systems-actions">
-                      <button type="button" class="edit-button" on:click={() => startEditSystem(system.id)}>Edit</button>
-                      <button type="button" class="danger" on:click={() => openDeleteSystemConfirm(system)}>Remove</button>
+                      <button type="button" class="edit-button" disabled={systemLoadState !== 'ready'} on:click={() => startEditSystem(system.id)}>Edit</button>
+                      <button type="button" class="danger" disabled={systemLoadState !== 'ready'} on:click={() => openDeleteSystemConfirm(system)}>Remove</button>
                     </div>
                   </div>
                 {/each}
@@ -6900,7 +7867,7 @@
                     <div class="file-input-group file-input-group--logo">
                       <input id="edit-system-logo" type="file" accept="image/*" on:change={(e) => handleLogoUpload(e, false)} />
                       <span class="file-input-group-divider" aria-hidden="true"><span>or</span></span>
-                      <input type="text" bind:value={editingSystemIcon} placeholder="Image URL" />
+                      <input type="text" bind:value={editingSystemIcon} aria-label="System logo image URL" placeholder="Image URL" />
                     </div>
                     <div class="system-logo-controls">
                       <button
@@ -6922,7 +7889,7 @@
                     {/if}
                   </div>
                   <div class="form-actions">
-                    <button type="button" on:click={saveEditSystem} class="save-button">Save</button>
+                    <button type="button" on:click={saveEditSystem} disabled={systemLoadState !== 'ready'} class="save-button">Save</button>
                     <button type="button" on:click={cancelEditSystem} class="cancel-button">Cancel</button>
                   </div>
                 </div>
@@ -6938,7 +7905,7 @@
           <!-- LIBRARY MANAGER VIEW -->
           <div class="admin-header">
             <button type="button" class="ghost back-to-hub" on:click={backToAdminHub}>← Hub</button>
-            <h2>Library Manager</h2>
+            <h2 id="admin-title">Library Manager</h2>
             <button type="button" class="popup-close" aria-label="Close admin panel" on:click={() => (adminOpen = false)}>×</button>
           </div>
 
@@ -7029,7 +7996,7 @@
                       </div>
                       <div class="admin-row-actions">
                         <button type="button" on:click|stopPropagation={() => wishlistAdminSection === 'console' ? startEditWishlistConsole(item as WishlistSystemItem) : startEditWishlistMedia(item as WishlistMediaItem)}>Edit</button>
-                        <button type="button" class="danger" on:click|stopPropagation={() => deleteWishlistSelection(wishlistAdminSection === 'console' ? 'console' : wishlistAdminSection, item.wishlistId)}>Delete</button>
+                        <button type="button" class="danger" on:click|stopPropagation={() => deleteWishlistSelection(wishlistAdminSection === 'console' ? 'console' : wishlistAdminSection, item.wishlistId, item)}>Delete</button>
                       </div>
                     </div>
                   {/each}
@@ -7079,6 +8046,7 @@
                 <button
                   type="button"
                   class="bulk-upload-toggle"
+                  disabled={bulkBusy}
                   on:click={() => {
                     bulkOpen = !bulkOpen;
                       resetBulkUploadState();
@@ -7088,12 +8056,13 @@
                 </button>
                 <div class="bulk-upload-body" class:open={bulkOpen}>
                   <p class="bulk-format-hint">
-                      {bulkUploadHintText()}
+                      {bulkUploadHintText(bulkSection)}
                   </p>
                   <textarea
                     class="bulk-upload-textarea"
                     bind:value={bulkText}
-                      placeholder={bulkUploadPlaceholder()}
+                    aria-label="Bulk upload entries"
+                      placeholder={bulkUploadPlaceholder(bulkSection)}
                     rows="6"
                     disabled={bulkBusy}
                   ></textarea>
@@ -7103,10 +8072,11 @@
                     disabled={!bulkText.trim() || bulkBusy}
                     on:click={bulkUpload}
                   >
-                      {bulkBusy ? 'Uploading...' : bulkUploadActionLabel()}
+                      {bulkBusy ? 'Uploading...' : bulkUploadActionLabel(bulkSection)}
                   </button>
                   {#if bulkTotalCount > 0 || bulkBusy}
                     <div class="bulk-progress-panel" role="status" aria-live="polite">
+                      <p>Upload: {bulkResultsContext}</p>
                       <div class="bulk-progress-track" aria-hidden="true">
                         <span class="bulk-progress-fill" style={`width: ${bulkProgressPercent}%`}></span>
                       </div>
@@ -7115,6 +8085,9 @@
                       </p>
                       {#if bulkErrorText}
                         <p class="bulk-progress-error">{bulkErrorText}</p>
+                      {/if}
+                      {#if bulkResults.some((result) => result.status === 'needs_review')}
+                        <p class="bulk-progress-error">Some items need review for ambiguous matches. Resolve them below.</p>
                       {/if}
                     </div>
                   {/if}
@@ -7136,7 +8109,7 @@
                                   <button
                                     type="button"
                                     class="bulk-review-candidate"
-                                    disabled={result.resolving}
+                                    disabled={bulkBusy || result.resolving}
                                     on:click={() => resolveBulkReviewItem(result, candidate)}
                                   >
                                     {candidate.title}
@@ -7155,13 +8128,13 @@
               </div>
 
               <!-- Bulk Add Wishlist to Library -->
-              {#if libraryAdminTab === 'wishlists' && (consoleWishlist.length > 0 || gameWishlist.length > 0 || musicWishlist.length > 0)}
+              {#if libraryAdminTab === 'wishlists' && (consoleWishlist.length > 0 || gameWishlist.length > 0 || musicWishlist.length > 0 || bulkAddWishlistStatusText)}
                 <div class="bulk-add-section">
                   <button
                     type="button"
                     class="bulk-add-toggle"
+                    disabled={bulkAddWishlistBusy}
                     on:click={() => {
-                      bulkAddWishlistBusy = false;
                       bulkAddWishlistResults = [];
                       bulkAddWishlistStatusText = '';
                     }}
@@ -7183,7 +8156,7 @@
                     <button
                       type="button"
                       class="bulk-add-button"
-                      disabled={bulkAddWishlistBusy}
+                      disabled={bulkAddWishlistBusy || adminBusy}
                       on:click={bulkAddWishlistToLibrary}
                     >
                       {bulkAddWishlistBusy ? 'Adding...' : 'Add to Library'}
@@ -7239,7 +8212,7 @@
                     <input id="wishlist-console-logo-image" type="text" bind:value={wishlistSystemForm.logoImage} placeholder="https://..." />
                   </div>
                   <div class="form-actions">
-                    <button type="submit">Save Wish List Item</button>
+                    <button type="submit" disabled={adminBusy}>Save Wish List Item</button>
                     <button type="button" on:click={resetWishlistSystemForm}>Clear</button>
                   </div>
                   {#if adminError}
@@ -7576,7 +8549,7 @@
                       class="launchbox-fetch-button"
                       class:pulse={canFetchMusicAlbumData() && !musicFetchBusy}
                       disabled={musicFetchBusy}
-                      on:click={fetchMusicAlbumData}
+                      on:click={() => fetchMusicAlbumData()}
                     >
                       {musicFetchBusy ? 'Fetching Music Data...' : 'Fetch Music Data'}
                     </button>
@@ -7622,7 +8595,7 @@
                     <textarea id="admin-notes" bind:value={adminForm.notes} rows="3" placeholder="Overview"></textarea>
                   </div>
                   <div class="form-actions">
-                    <button type="submit" disabled={adminBusy}>{wishlistEditingId === 'new' ? 'Create Wish List Item' : 'Save Changes'}</button>
+                    <button type="submit" disabled={adminBusy}>{wishlistCreating ? 'Create Wish List Item' : 'Save Changes'}</button>
                     <button type="button" on:click={() => { wishlistEditingId = null; adminContextItem = null; }}>Clear</button>
                   </div>
                   {#if adminError}
@@ -7959,7 +8932,7 @@
                       class="launchbox-fetch-button"
                       class:pulse={canFetchMusicAlbumData() && !musicFetchBusy}
                       disabled={musicFetchBusy}
-                      on:click={fetchMusicAlbumData}
+                      on:click={() => fetchMusicAlbumData()}
                     >
                       {musicFetchBusy ? 'Fetching Music Data...' : 'Fetch Music Data'}
                     </button>
@@ -8036,6 +9009,7 @@
                         resetAdminForm(wishlistAdminSection === 'music' ? 'Music' : 'Games');
                       }
                       wishlistEditingId = 'new';
+                      wishlistCreating = true;
                       return;
                     }
                     resetAdminForm(libraryAdminTab === 'music' ? 'Music' : 'Games');
@@ -8065,8 +9039,8 @@
 {/if}
 
 {#if fetchToolsOpen}
-  <div class="fetch-tools-overlay" role="dialog" aria-modal="true" aria-label="Fetch tools">
-    <button type="button" class="fetch-tools-backdrop" aria-label="Close fetch tools" on:click={closeFetchToolsPopup}></button>
+  <div class="fetch-tools-overlay" role="dialog" aria-modal="true" aria-label="Fetch tools" tabindex="-1" use:modalFocus>
+    <button type="button" class="fetch-tools-backdrop" tabindex="-1" aria-hidden="true" aria-label="Close fetch tools" on:click={closeFetchToolsPopup}></button>
     <div class="fetch-tools-panel">
       <div class="admin-header">
         <h2>Fetch Tools</h2>
