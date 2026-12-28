@@ -36,6 +36,7 @@ for (const { failure, width } of [
       await page.goto('/', { waitUntil: 'domcontentloaded' });
       await page.locator('.boot-screen').press('Space');
       await page.getByRole('button', { name: 'Games', exact: true }).click();
+      await page.mouse.move(0, 0);
       await expect.poll(() => attempts).toBe(1);
       const idleCount = width <= 980
         ? page.locator('.console-header-state--idle .console-header-count-copy')

@@ -5,6 +5,110 @@ from unittest.mock import patch
 from fastapi import HTTPException
 
 import main
+import requests
+import json
+
+
+def provider_response(url, body, status=200):
+    response = requests.Response()
+    response.url = url
+    response.status_code = status
+    response._content = body.encode()
+    response._content_consumed = True
+    return response
+
+
+class PublicPricingAdapterTests(unittest.TestCase):
+    product_url = "https://www.pricecharting.com/game/playstation-2/god-of-war"
+    product_html = """
+        <h1 id="product_name">God of War <a>Playstation 2</a></h1>
+        <td id="used_price"><span class="price">$15.15</span><span class="change">$1.20</span></td>
+        <td id="complete_price"><span class="price">$27.22</span></td>
+        <td id="new_price"><span class="price">$54.01</span></td>
+    """
+
+    def tearDown(self):
+        main._pricing_response_cache.clear()
+        main._pricing_blocked_until.clear()
+        main.admin_tokens.pop("pricing-adapter-test", None)
+
+    def test_exact_product_fetch_reads_public_page_without_search(self):
+        main.admin_tokens["pricing-adapter-test"] = True
+        with patch.object(main, "pricing_get", return_value=provider_response(self.product_url, self.product_html)), patch.object(
+            main, "find_pricecharting_product_candidates", side_effect=AssertionError("must not search")
+        ):
+            result = main.fetch_game_price_data(main.PriceChartingPriceDataRequest(
+                title="God of War", platform="PlayStation 2", product_url=self.product_url,
+            ), authorization="Bearer pricing-adapter-test")
+        data = json.loads(result["price_data_json"])
+        self.assertEqual(data["average"]["loose"]["value"], 15.15)
+        self.assertEqual(data["average"]["cib"]["value"], 27.22)
+        self.assertEqual(data["price_basis"], "guide")
+        self.assertIsNone(data["average_change_percent"])
+        self.assertIsNone(data["sold_range"])
+
+    def test_product_url_and_sequel_validation(self):
+        with patch.object(main, "pricing_get", return_value=provider_response(self.product_url, self.product_html)) as get:
+            self.assertIsNone(main.fetch_pricecharting_public_product(self.product_url, "God of War II", "PlayStation 2"))
+            for url in ["https://example.com/game/a/b", "https://www.pricecharting.com/game/a/../../other"]:
+                with self.assertRaises(HTTPException) as caught:
+                    main.fetch_pricecharting_public_product(url, "God of War", "PlayStation 2")
+                self.assertEqual(caught.exception.status_code, 400)
+            self.assertEqual(get.call_count, 1)
+
+    def test_requests_are_cached_and_credentials_are_host_scoped(self):
+        response = provider_response(self.product_url, self.product_html)
+        with patch.object(main.requests, "get", return_value=response) as get, patch.object(main, "pricing_throttle"), patch.object(main, "DISCOGS_USER_TOKEN", "test-token"):
+            main.pricing_get(self.product_url)
+            main.pricing_get(self.product_url)
+            self.assertEqual(get.call_count, 1)
+            self.assertNotIn("Authorization", get.call_args.kwargs["headers"])
+            self.assertEqual(get.call_args.kwargs["headers"]["Accept"], "text/html")
+            self.assertIn("Authorization", main.pricing_headers(url="https://api.discogs.com/releases/1"))
+
+    def test_provider_refusal_stops_repeated_requests(self):
+        for status in [403, 429]:
+            main._pricing_blocked_until.clear()
+            with patch.object(main.requests, "get", return_value=provider_response(self.product_url, "blocked", status)) as get, patch.object(main, "pricing_throttle"):
+                for _ in range(2):
+                    with self.assertRaises(HTTPException) as caught:
+                        main.pricing_get(self.product_url)
+                    self.assertEqual(caught.exception.status_code, 503)
+                self.assertEqual(get.call_count, 1)
+
+    def test_oversized_response_is_rejected_not_cached(self):
+        response = provider_response(self.product_url, "x" * (2 * 1024 * 1024 + 1))
+        with patch.object(main.requests, "get", return_value=response), patch.object(main, "pricing_throttle"):
+            with self.assertRaises(HTTPException) as caught:
+                main.pricing_get(self.product_url)
+        self.assertEqual(caught.exception.status_code, 502)
+        self.assertFalse(main._pricing_response_cache)
+
+    def test_discogs_requires_token_before_any_request(self):
+        with patch.object(main, "DISCOGS_USER_TOKEN", ""), patch.object(main.requests, "get") as get:
+            with self.assertRaises(HTTPException) as caught:
+                main.pricing_get("https://api.discogs.com/releases/42")
+        self.assertEqual(caught.exception.status_code, 503)
+        self.assertIn("DISCOGS_USER_TOKEN", caught.exception.detail)
+        get.assert_not_called()
+
+    def test_discogs_multiple_pressings_require_selection_not_averaging(self):
+        response = provider_response("https://api.discogs.com/database/search", json.dumps({"results": [
+            {"id": 1, "title": "Daft Punk - Discovery"},
+            {"id": 2, "title": "Daft Punk - Discovery"},
+        ]}))
+        with patch.object(main, "pricing_get", return_value=response) as get:
+            with self.assertRaises(HTTPException) as caught:
+                main.fetch_discogs_price_data("Discovery", "Daft Punk")
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(main.score_discogs_release({"title": "Daft Punk - Random Access Memories"}, "Daft Punk", "Discovery"), 0)
+        self.assertEqual(main.score_discogs_release({"title": "Other Artist - Discovery"}, "Daft Punk", "Discovery"), 0)
+
+    def test_json_cents_and_html_dollars_have_correct_units(self):
+        self.assertEqual(main.parse_pricecharting_price(2722), 27.22)
+        self.assertEqual(main.parse_pricecharting_price("2722"), 27.22)
+        self.assertEqual(main.parse_pricecharting_price("$27.22"), 27.22)
 
 
 class PriceFetchToolEndpointTests(unittest.TestCase):

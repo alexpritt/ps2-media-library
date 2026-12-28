@@ -11,6 +11,7 @@ import re
 import threading
 import time
 import unicodedata
+from collections import OrderedDict
 from defusedxml import ElementTree as ET
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -18,10 +19,6 @@ from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 from xml.etree.ElementTree import Element
 
 import requests
-try:
-    import cloudscraper
-except Exception:  # pragma: no cover - optional dependency fallback
-    cloudscraper = None
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -29,6 +26,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from bs4 import BeautifulSoup
 from sqlalchemy import text
 from sqlmodel import Field, Session, SQLModel, create_engine, select
+from music_releases import fetch_release, search_releases
 
 DATABASE_PATH = Path(os.getenv("DATABASE_PATH", str(Path(__file__).parent / "media.db")))
 FRONTEND_BUILD_DIR = Path(__file__).parent.parent / "frontend" / "build"
@@ -115,6 +113,9 @@ _launchbox_metadata_refresh_lock = threading.Lock()
 LAUNCHBOX_METADATA_MAX_BYTES = 64 * 1024 * 1024
 _pricing_last_request_at = 0.0
 _pricing_request_lock = threading.Lock()
+_pricing_get_lock = threading.Lock()
+_pricing_response_cache: OrderedDict = OrderedDict()
+_pricing_blocked_until: Dict[str, float] = {}
 _pricing_scheduler_started = False
 logger = logging.getLogger("ps2-media-library")
 
@@ -919,6 +920,17 @@ class DeezerSearchRequest(SQLModel):
     artist: Optional[str] = None
 
 
+class MusicReleaseSearchRequest(SQLModel):
+    title: str = Field(min_length=1)
+    artist: str = Field(min_length=1)
+    source: Literal["musicbrainz", "discogs"] = "musicbrainz"
+
+
+class MusicReleaseRequest(SQLModel):
+    release_id: str = Field(min_length=1)
+    source: Literal["musicbrainz", "discogs"] = "musicbrainz"
+
+
 class PriceChartingPriceDataRequest(SQLModel):
     title: str
     platform: str
@@ -1269,7 +1281,7 @@ def normalize_title_for_match(value: str) -> str:
 def metadata_lookup_title(title: str) -> str:
     # Physical-copy labels are not part of the provider's game or album title.
     title = re.sub(
-        r"\s*\[(?=[^\]]*(?:disc only|steelbook|steelcase|edition|anniversary|signed))[^\]]+\]\s*$",
+        r"\s*\[(?=[^\]]*(?:disc only|steelbook|steelcase|edition|anniversary|signed|vinyl|limited|colored|coloured|pressing|box set|deluxe))[^\]]+\]\s*$",
         "", title, flags=re.IGNORECASE,
     )
     title = re.sub(
@@ -1840,6 +1852,9 @@ def process_fetch_tool_music_item(item: MediaItem, mode: str, force: bool, album
         item.genre, did_change = set_optional_text(item.genre, fetched.get("genre"), force)
         changed = changed or did_change
 
+        item.notes, did_change = set_optional_text(item.notes, fetched.get("notes"), False)
+        changed = changed or did_change
+
         incoming_release_date = normalize_release_date(fetched.get("release_date"))
         item.release_date, did_change = set_optional_text(item.release_date, incoming_release_date, force)
         changed = changed or did_change
@@ -1855,7 +1870,7 @@ def process_fetch_tool_music_item(item: MediaItem, mode: str, force: bool, album
         "mode": mode,
         "changed": changed,
         "data_source": "deezer",
-        "status_note": "",
+        "status_note": fetched.get("status_note", ""),
     }
 
 
@@ -2030,6 +2045,15 @@ def fetch_music_album_data(album: str, artist: str, deezer_album_id: Optional[in
         resolved_artist = detail_artist.get("name", artist)
     elif isinstance(best_artist, dict):
         resolved_artist = best_artist.get("name", artist)
+    tracks_root = album_details.get("tracks")
+    tracks = tracks_root.get("data", []) if isinstance(tracks_root, dict) else []
+    track_titles = [entry.get("title") for entry in tracks if isinstance(entry, dict) and entry.get("title")]
+    notes = "Digital-release track listing (Deezer):\n" + "\n".join(
+        f"{index + 1}. {title}" for index, title in enumerate(track_titles)
+    ) if track_titles else ""
+    status_note = "Deezer describes a digital release. Use Find your vinyl pressing for edition-specific artwork."
+    if not cover_image:
+        status_note += " Cover download was unavailable; upload an image or select a verified pressing."
     return {
         "title": album if metadata_lookup_title(album) != album else album_details.get("title") or best.get("title", album),
         "artist": resolved_artist,
@@ -2037,6 +2061,8 @@ def fetch_music_album_data(album: str, artist: str, deezer_album_id: Optional[in
         "release_date": release_date,
         "year_released": year_released,
         "coverImage": cover_image,
+        "notes": notes,
+        "status_note": status_note,
     }
 
 
@@ -2073,12 +2099,12 @@ def pricing_throttle() -> None:
         _pricing_last_request_at = time.monotonic()
 
 
-def pricing_headers(extra: Optional[dict] = None) -> dict:
+def pricing_headers(extra: Optional[dict] = None, url: str = "") -> dict:
     headers = {
         "User-Agent": PRICE_USER_AGENT,
-        "Accept": "text/html,application/json,*/*",
+        "Accept": "text/html" if urlparse(url).hostname == "www.pricecharting.com" else "application/json",
     }
-    if DISCOGS_USER_TOKEN:
+    if DISCOGS_USER_TOKEN and urlparse(url).hostname == "api.discogs.com":
         headers["Authorization"] = f"Discogs token={DISCOGS_USER_TOKEN}"
     if extra:
         headers.update(extra)
@@ -2086,10 +2112,35 @@ def pricing_headers(extra: Optional[dict] = None) -> dict:
 
 
 def pricing_get(url: str, params: Optional[dict] = None, timeout: int = 25) -> requests.Response:
-    pricing_throttle()
-    response = requests.get(url, params=params, headers=pricing_headers(), timeout=timeout)
-    response.raise_for_status()
-    return response
+    host = urlparse(url).hostname or ""
+    key = (url, tuple(sorted((params or {}).items())))
+    with _pricing_get_lock:
+        now = time.monotonic()
+        cached = _pricing_response_cache.get(key)
+        if cached and now - cached[0] < 3600:
+            _pricing_response_cache.move_to_end(key)
+            return cached[1]
+        if host == "api.discogs.com" and not DISCOGS_USER_TOKEN:
+            raise HTTPException(status_code=503, detail="Discogs requires a personal access token. Configure DISCOGS_USER_TOKEN on the backend; do not enter it into item forms.")
+        if now < _pricing_blocked_until.get(host, 0):
+            raise HTTPException(status_code=503, detail=f"{host} is temporarily unavailable or rate-limited. Wait five minutes before retrying.")
+        pricing_throttle()
+        with requests.get(url, params=params, headers=pricing_headers(url=url), timeout=timeout, stream=True) as response:
+            if response.status_code in {401, 403, 429, 503}:
+                _pricing_blocked_until[host] = time.monotonic() + 300
+                raise HTTPException(status_code=503, detail=f"{host} refused the request ({response.status_code}). No challenge bypass or automatic retry was attempted.")
+            response.raise_for_status()
+            content = io.BytesIO()
+            for chunk in response.iter_content(chunk_size=65536):
+                if content.tell() + len(chunk) > 2 * 1024 * 1024:
+                    raise HTTPException(status_code=502, detail=f"{host} returned an oversized metadata response.")
+                content.write(chunk)
+            response._content = content.getvalue()
+        _pricing_response_cache[key] = (time.monotonic(), response)
+        _pricing_response_cache.move_to_end(key)
+        while len(_pricing_response_cache) > 32:
+            _pricing_response_cache.popitem(last=False)
+        return response
 
 
 def parse_money(value: str) -> Optional[float]:
@@ -2205,17 +2256,14 @@ def pricecharting_slugify(value: str) -> str:
 def find_pricecharting_product_candidates(title: str, platform: str, limit: int = 8) -> List[dict]:
     """Return scored PriceCharting product candidates (score >= 50), best first."""
     search_url = "https://www.pricecharting.com/search-products"
-    try:
-        response = pricing_get(search_url, params={"type": "prices", "q": f"{title} {platform}"})
-    except Exception:
-        return []
+    response = pricing_get(search_url, params={"type": "prices", "q": f"{title} {platform}"})
 
     candidates: List[Tuple[int, dict]] = []
 
     try:
         payload = response.json()
-    except Exception:
-        payload = None
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail="PriceCharting search returned an unreadable response. Use a specific public product URL instead.") from exc
 
     if isinstance(payload, dict):
         products = payload.get("products")
@@ -2241,9 +2289,9 @@ def find_pricecharting_product_candidates(title: str, platform: str, limit: int 
                     "title": product_name,
                     "platform": console_name,
                     "url": f"https://www.pricecharting.com/game/{console_slug}/{product_slug}",
-                    "loose": parse_money(product.get("price1") or ""),
-                    "complete": parse_money(product.get("price3") or ""),
-                    "new": parse_money(product.get("price2") or ""),
+                    "loose": parse_pricecharting_price(product.get("price1")),
+                    "complete": parse_pricecharting_price(product.get("price3")),
+                    "new": parse_pricecharting_price(product.get("price2")),
                 }))
 
     candidates.sort(key=lambda entry: entry[0], reverse=True)
@@ -2266,51 +2314,86 @@ def format_pricecharting_match(match: dict) -> dict:
     cib_price = match.get("complete") if isinstance(match.get("complete"), (float, int)) else None
     new_price = match.get("new") if isinstance(match.get("new"), (float, int)) else None
 
-    sold_prices = [price for price in [loose_price, cib_price, new_price] if isinstance(price, (float, int))]
-    sold_range = None
-    if sold_prices:
-        sold_range = {"min": min(float(price) for price in sold_prices), "max": max(float(price) for price in sold_prices)}
-
-    average_change_percent = None
-    if len(sold_prices) >= 2:
-        lowest_price = min(float(price) for price in sold_prices)
-        highest_price = max(float(price) for price in sold_prices)
-        if lowest_price > 0:
-            average_change_percent = ((highest_price - lowest_price) / lowest_price) * 100.0
-
-    # Per-condition sold ranges
-    sold_range_by_condition = {}
-    if loose_price is not None:
-        sold_range_by_condition["loose"] = {"min": loose_price, "max": loose_price}
-    if cib_price is not None:
-        sold_range_by_condition["cib"] = {"min": cib_price, "max": cib_price}
-    if new_price is not None:
-        sold_range_by_condition["new"] = {"min": new_price, "max": new_price}
-
     return {
         "kind": "game",
         "source": "pricecharting",
+        "price_basis": "guide",
         "source_url": match.get("url"),
         "average": {
             "loose": {"value": loose_price, "url": f"{match.get('url')}?condition=Loose" if match.get("url") else None},
             "cib": {"value": cib_price, "url": f"{match.get('url')}?condition=Complete" if match.get("url") else None},
             "new": {"value": new_price, "url": f"{match.get('url')}?condition=New" if match.get("url") else None},
         },
-        "average_change_percent": average_change_percent,
-        "sold_range": sold_range,
-        "sold_range_by_condition": sold_range_by_condition,
+        "average_change_percent": None,
+        "sold_range": None,
+        "sold_range_by_condition": {},
     }
 
 
 def fetch_pricecharting_price_data(title: str, platform: str) -> Optional[dict]:
-    match = find_pricecharting_product_match(title, platform)
+    lookup_title = re.sub(r"\s*\[disc only\]\s*$", "", title, flags=re.IGNORECASE).strip()
+    direct_url = f"https://www.pricecharting.com/game/{pricecharting_slugify(platform)}/{pricecharting_slugify(lookup_title)}"
+    try:
+        match = fetch_pricecharting_public_product(direct_url, title, platform)
+    except requests.HTTPError as exc:
+        if exc.response is None or exc.response.status_code != 404:
+            raise
+        match = None
+    if not match:
+        match = find_pricecharting_product_match(title, platform)
     if not match:
         return None
     return format_pricecharting_match(match)
 
 
+def parse_pricecharting_price(value) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) or (isinstance(value, str) and value.isdigit()):
+        return float(value) / 100
+    return parse_money(str(value))
+
+
+def fetch_pricecharting_public_product(product_url: str, title: str, platform: str) -> Optional[dict]:
+    parsed = urlparse(product_url)
+    if parsed.scheme != "https" or parsed.netloc != "www.pricecharting.com" or not re.fullmatch(r"/game/[a-z0-9-]+/[a-z0-9-]+/?", parsed.path):
+        raise HTTPException(status_code=400, detail="Select an HTTPS PriceCharting game product URL.")
+    response = pricing_get(f"https://www.pricecharting.com{parsed.path}")
+    soup = BeautifulSoup(response.text, "html.parser")
+    heading = soup.select_one("#product_name")
+    console = heading.find("a") if heading else None
+    if not heading or not console:
+        raise HTTPException(status_code=502, detail="PriceCharting did not return a readable product page.")
+    candidate_title = heading.get_text(" ", strip=True).removesuffix(console.get_text(" ", strip=True)).strip()
+    candidate_platform = console.get_text(" ", strip=True)
+    if normalize_launchbox_key(platform) not in normalize_launchbox_key(candidate_platform):
+        return None
+    if re.findall(r"\b\d+\b", normalize_launchbox_match_title(title)) != re.findall(r"\b\d+\b", normalize_launchbox_match_title(candidate_title)):
+        return None
+    if _title_has_edition_term(normalize_title_for_match(title)) != _title_has_edition_term(normalize_title_for_match(candidate_title)):
+        return None
+    if score_pricecharting_candidate(candidate_title, candidate_platform, title, platform) < 50:
+        return None
+    prices = {}
+    for field, selector in (("loose", "#used_price .price"), ("complete", "#complete_price .price"), ("new", "#new_price .price")):
+        element = soup.select_one(selector)
+        prices[field] = parse_money(element.get_text(" ", strip=True)) if element else None
+    if all(value is None for value in prices.values()):
+        raise HTTPException(status_code=404, detail="This PriceCharting product has no current prices.")
+    return {"title": candidate_title, "platform": candidate_platform, "url": response.url, **prices}
+
+
 def score_discogs_release(result: dict, artist: str, album: str) -> int:
-    score = score_music_match(result, artist, album)
+    release_title = result.get("title", "")
+    release_artist, separator, release_album = release_title.partition(" - ")
+    if separator and (
+        normalize_title_for_match(artist) not in normalize_title_for_match(release_artist)
+        or normalize_title_for_match(album) not in normalize_title_for_match(release_album)
+    ):
+        return 0
+    if not separator:
+        return 0
+    score = score_music_match({"title": release_album if separator else release_title, "artist": {"name": release_artist if separator else ""}}, artist, album)
     community = result.get("community") if isinstance(result, dict) else {}
     if isinstance(community, dict):
         score += int(min(40, (community.get("have") or 0) / 800))
@@ -2379,15 +2462,19 @@ def search_discogs_release_candidates(album: str, artist: str, limit: int = 8) -
             params={"q": f"{album} {artist}", "type": "release", "format": "Vinyl", "per_page": 25, "page": 1},
         )
         payload = response.json() if response.content else {}
-    except Exception:
-        return []
+    except HTTPException:
+        raise
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"Discogs release search failed: {exc}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail="Discogs returned unreadable release data.") from exc
 
     results = payload.get("results") if isinstance(payload, dict) else []
     if not isinstance(results, list) or not results:
         return []
 
     ranked = sorted(
-        [entry for entry in results if isinstance(entry, dict)],
+        [entry for entry in results if isinstance(entry, dict) and score_discogs_release(entry, artist, metadata_lookup_title(album)) > 0],
         key=lambda entry: score_discogs_release(entry, artist, album),
         reverse=True,
     )
@@ -2422,18 +2509,18 @@ def search_discogs_release_candidates(album: str, artist: str, limit: int = 8) -
 
 def _format_discogs_single_release_price(price_value: float, is_limited: bool, link: Optional[str]) -> dict:
     link_with_anchor = f"{link}#marketplace" if link else None
-    condition_key = "limited" if is_limited else "standard"
     return {
         "kind": "music",
         "source": "discogs",
+        "price_basis": "asking",
         "source_url": link_with_anchor,
         "average": {
             "standard": {"value": price_value if not is_limited else None, "url": link_with_anchor if not is_limited else None},
             "limited": {"value": price_value if is_limited else None, "url": link_with_anchor if is_limited else None},
         },
         "average_change_percent": None,
-        "sold_range": {"min": price_value, "max": price_value},
-        "sold_range_by_condition": {condition_key: {"min": price_value, "max": price_value}},
+        "sold_range": None,
+        "sold_range_by_condition": {},
     }
 
 
@@ -2442,18 +2529,25 @@ def fetch_discogs_release_price_data(release_id: int) -> Optional[dict]:
     try:
         release_response = pricing_get(f"https://api.discogs.com/releases/{release_id}")
         release_payload = release_response.json() if release_response.content else {}
-    except Exception:
-        release_payload = {}
+    except HTTPException:
+        raise
+    except (requests.RequestException, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"Discogs release details failed: {exc}") from exc
 
     try:
-        stats_response = pricing_get(f"https://api.discogs.com/marketplace/stats/{release_id}")
+        stats_response = pricing_get(f"https://api.discogs.com/marketplace/stats/{release_id}", params={"curr_abbr": "USD"})
         stats_payload = stats_response.json() if stats_response.content else {}
-    except Exception:
-        return None
+    except HTTPException:
+        raise
+    except (requests.RequestException, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"Discogs marketplace pricing failed: {exc}") from exc
 
-    lowest_price = ((stats_payload or {}).get("lowest_price") or {}).get("value")
-    if not isinstance(lowest_price, (float, int)):
+    lowest = (stats_payload or {}).get("lowest_price") or {}
+    lowest_price = lowest.get("value")
+    if not isinstance(lowest_price, (float, int)) or isinstance(lowest_price, bool) or lowest_price <= 0:
         return None
+    if lowest.get("currency") not in {None, "USD"}:
+        raise HTTPException(status_code=502, detail="Discogs did not supply pricing in USD.")
 
     price_value = float(lowest_price)
     is_limited = discogs_release_is_limited(release_payload) if isinstance(release_payload, dict) else False
@@ -2468,7 +2562,8 @@ def fetch_discogs_price_data(album: str, artist: str) -> Optional[dict]:
         response = pricing_get(
             search_url,
             params={
-                "q": f"{album} {artist}",
+                "release_title": metadata_lookup_title(album),
+                "artist": artist,
                 "type": "release",
                 "format": "Vinyl",
                 "per_page": 25,
@@ -2476,87 +2571,24 @@ def fetch_discogs_price_data(album: str, artist: str) -> Optional[dict]:
             },
         )
         payload = response.json() if response.content else {}
-    except Exception:
-        return None
+    except HTTPException:
+        raise
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"Discogs price search failed: {exc}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail="Discogs returned unreadable search data.") from exc
 
     results = payload.get("results") if isinstance(payload, dict) else []
     if not isinstance(results, list) or not results:
         return None
 
-    ranked = sorted(
-        [entry for entry in results if isinstance(entry, dict)],
-        key=lambda entry: score_discogs_release(entry, artist, album),
-        reverse=True,
-    )
-
-    standard_prices: List[float] = []
-    limited_prices: List[float] = []
-    all_prices: List[float] = []
-    standard_url = None
-    limited_url = None
-
-    for release in ranked[:12]:
-        release_id = release.get("id")
-        if not isinstance(release_id, int):
-            continue
-        try:
-            stats_response = pricing_get(f"https://api.discogs.com/marketplace/stats/{release_id}")
-            stats_payload = stats_response.json() if stats_response.content else {}
-        except Exception:
-            continue
-
-        lowest_price = ((stats_payload or {}).get("lowest_price") or {}).get("value")
-        if not isinstance(lowest_price, (float, int)):
-            continue
-
-        price_value = float(lowest_price)
-        if price_value <= 0:
-            continue
-
-        is_limited = discogs_release_is_limited(release)
-        link = discogs_release_url(release)
-
-        if is_limited:
-            limited_prices.append(price_value)
-            if not limited_url and link:
-                limited_url = f"{link}#marketplace"
-        else:
-            standard_prices.append(price_value)
-            if not standard_url and link:
-                standard_url = f"{link}#marketplace"
-
-        all_prices.append(price_value)
-
-    standard_average = average(standard_prices)
-    limited_average = average(limited_prices)
-
-    sold_range = None
-    if all_prices:
-        sold_range = {"min": min(all_prices), "max": max(all_prices)}
-
-    average_change_percent = None
-    if standard_average is not None and limited_average is not None and standard_average > 0:
-        average_change_percent = ((limited_average - standard_average) / standard_average) * 100.0
-
-    # Per-edition sold ranges
-    sold_range_by_condition = {}
-    if standard_prices:
-        sold_range_by_condition["standard"] = {"min": min(standard_prices), "max": max(standard_prices)}
-    if limited_prices:
-        sold_range_by_condition["limited"] = {"min": min(limited_prices), "max": max(limited_prices)}
-
-    return {
-        "kind": "music",
-        "source": "discogs",
-        "source_url": standard_url or limited_url,
-        "average": {
-            "standard": {"value": standard_average, "url": standard_url},
-            "limited": {"value": limited_average, "url": limited_url},
-        },
-        "average_change_percent": average_change_percent,
-        "sold_range": sold_range,
-        "sold_range_by_condition": sold_range_by_condition,
-    }
+    matches = [entry for entry in results if isinstance(entry, dict) and score_discogs_release(entry, artist, metadata_lookup_title(album)) >= 80]
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise HTTPException(status_code=409, detail="Multiple vinyl pressings match. Use Show Alternatives to choose your exact release before fetching its asking price.")
+    release_id = matches[0].get("id")
+    return fetch_discogs_release_price_data(release_id) if isinstance(release_id, int) else None
 
 
 def fetch_discogs_music_art_option_urls(album: str, artist: str) -> List[str]:
@@ -2578,10 +2610,10 @@ def fetch_discogs_music_art_option_urls(album: str, artist: str) -> List[str]:
         parsed_results = payload.get("results") if isinstance(payload, dict) else []
         if isinstance(parsed_results, list):
             results = parsed_results
-    except Exception:
-        # Discogs API can be unavailable/unauthenticated in some environments.
-        # Fall through to a web search fallback instead of hard-failing.
-        results = []
+    except HTTPException:
+        raise
+    except (requests.RequestException, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"Discogs art search failed: {exc}") from exc
 
     options: List[str] = []
     seen_canonical = set()
@@ -2607,41 +2639,7 @@ def fetch_discogs_music_art_option_urls(album: str, artist: str) -> List[str]:
     if options:
         return options
 
-    # Fallback: scrape Discogs public search results for release thumbnails.
-    search_query = f"{artist} {album}".strip()
-    search_page_url = f"https://www.discogs.com/search/?type=all&q={quote(search_query)}"
-    try:
-        if cloudscraper is not None:
-            scraper = cloudscraper.create_scraper(browser={"browser": "chrome", "platform": "windows", "mobile": False})
-            response = scraper.get(search_page_url, timeout=20, headers=pricing_headers())
-        else:
-            response = requests.get(search_page_url, timeout=20, headers=pricing_headers())
-        response.raise_for_status()
-        soup = BeautifulSoup(response.text, "html.parser")
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Could not query Discogs art options: {exc}") from exc
-
-    for image in soup.select("img"):
-        image_url = (image.get("data-src") or image.get("src") or "").strip()
-        if not image_url:
-            continue
-        if image_url.startswith("//"):
-            image_url = f"https:{image_url}"
-        if "discogs" not in image_url.lower():
-            continue
-        parsed = urlparse(image_url)
-        canonical = f"{parsed.netloc.lower()}{parsed.path}"
-        if not canonical or canonical in seen_canonical:
-            continue
-        seen_canonical.add(canonical)
-        options.append(image_url)
-        if len(options) >= 12:
-            break
-
-    if not options:
-        raise HTTPException(status_code=404, detail=f'Could not find art options for "{album}" by {artist} on Discogs.')
-
-    return options
+    raise HTTPException(status_code=404, detail=f'No Discogs artwork found for "{album}" by {artist}. Select an exact vinyl release or upload your own cover photograph.')
 
 
 def fetch_deezer_music_art_option_urls(album: str, artist: str) -> List[str]:
@@ -4151,8 +4149,7 @@ def fetch_item_price_data(
 
         try:
             if product_url and item.category == "Games" and item.platform:
-                candidates = find_pricecharting_product_candidates(item.title, item.platform)
-                match = next((candidate for candidate in candidates if candidate.get("url") == product_url), None)
+                match = fetch_pricecharting_public_product(product_url, item.title, item.platform)
                 fetched = format_pricecharting_match(match) if match else None
                 if fetched:
                     apply_price_data_to_item(item, fetched)
@@ -4162,6 +4159,8 @@ def fetch_item_price_data(
                     apply_price_data_to_item(item, fetched)
             else:
                 fetched = fetch_and_store_price_data_for_item(item, force=True)
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Could not fetch price data: {exc}") from exc
 
@@ -4198,13 +4197,14 @@ def fetch_wishlist_item_price_data(
     item = MediaItem(title=title, category=category, platform=platform, artist=artist, genre="")
     try:
         if request.product_url and category == "Games":
-            candidates = find_pricecharting_product_candidates(title, platform or "")
-            match = next((candidate for candidate in candidates if candidate.get("url") == request.product_url), None)
+            match = fetch_pricecharting_public_product(request.product_url, title, platform or "")
             fetched = format_pricecharting_match(match) if match else None
         elif request.release_id is not None and category == "Music":
             fetched = fetch_discogs_release_price_data(request.release_id)
         else:
             fetched = fetch_price_data_for_item(item)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Could not fetch price data: {exc}") from exc
 
@@ -4228,6 +4228,8 @@ def fetch_game_price_candidates(payload: PriceChartingPriceDataRequest, authoriz
 
     try:
         candidates = find_pricecharting_product_candidates(title, platform)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Could not search PriceCharting: {exc}") from exc
 
@@ -4259,11 +4261,12 @@ def fetch_game_price_data(payload: PriceChartingPriceDataRequest, authorization:
 
     try:
         if payload.product_url:
-            candidates = find_pricecharting_product_candidates(title, platform)
-            match = next((candidate for candidate in candidates if candidate.get("url") == payload.product_url), None)
+            match = fetch_pricecharting_public_product(payload.product_url, title, platform)
             fetched = format_pricecharting_match(match) if match else None
         else:
             fetched = fetch_pricecharting_price_data(title, platform)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Could not fetch game price data: {exc}") from exc
 
@@ -4289,6 +4292,8 @@ def fetch_music_price_candidates(payload: DiscogsPriceDataRequest, authorization
 
     try:
         candidates = search_discogs_release_candidates(title, artist)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Could not search Discogs: {exc}") from exc
 
@@ -4313,6 +4318,8 @@ def fetch_music_price_data(payload: DiscogsPriceDataRequest, authorization: Opti
             fetched = fetch_discogs_release_price_data(payload.release_id)
         else:
             fetched = fetch_discogs_price_data(title, artist)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Could not fetch music price data: {exc}") from exc
 
@@ -4501,6 +4508,29 @@ def search_deezer_albums_endpoint(payload: DeezerSearchRequest, authorization: O
         raise HTTPException(status_code=502, detail=f"Could not search Deezer: {exc}") from exc
 
     return {"results": results}
+
+
+@app.post("/api/music/releases/search")
+def search_music_releases(payload: MusicReleaseSearchRequest, authorization: Optional[str] = Header(default=None)) -> dict:
+    require_admin(authorization)
+    if not payload.title.strip() or not payload.artist.strip():
+        raise HTTPException(status_code=400, detail="Enter an album title and artist before searching releases.")
+    try:
+        return {"results": search_releases(metadata_lookup_title(payload.title), payload.artist.strip(), payload.source, pricing_get)}
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"Release search provider is unavailable: {exc}") from exc
+
+
+@app.post("/api/music/releases/data")
+def get_music_release(payload: MusicReleaseRequest, authorization: Optional[str] = Header(default=None)) -> dict:
+    require_admin(authorization)
+    try:
+        data = fetch_release(payload.release_id, payload.source, pricing_get)
+        data["release_date"] = normalize_release_date(data["release_date"])
+        data["year_released"] = parse_optional_int((data["release_date"] or "")[:4])
+        return data
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"Release metadata provider is unavailable: {exc}") from exc
 
 
 @app.post("/api/deezer/music-data")

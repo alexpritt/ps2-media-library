@@ -65,8 +65,8 @@ When a fetch source finds multiple plausible matches, the backend raises `HTTPEx
 
 - `POST /api/launchbox/game-data` with `launchbox_url` set — existing, unchanged; persists directly when `item_id` is also provided.
 - `POST /api/deezer/music-data` with `album_id` set — bypasses search/scoring and fetches that exact Deezer album.
-- `POST /api/pricing/game-data` with `product_url` set — applies that specific PriceCharting listing instead of auto-picking.
-- `POST /api/pricing/music-data` with `release_id` set — applies that specific Discogs release instead of the standard aggregation.
+- `POST /api/pricing/game-data` with `product_url` set — reads the selected HTTPS PriceCharting public game page directly, with strict host/path, platform, sequel and edition checks; does not rerun search.
+- `POST /api/pricing/music-data` with `release_id` set — applies that specific Discogs release's lowest asking price in USD.
 - `POST /api/pricing/fetch/{item_id}` and `POST /api/pricing/fetch-wishlist` also accept optional `product_url`/`release_id` to persist an explicitly-chosen pricing candidate directly to an item.
 - `POST /api/fetch-tools/music/{item_id}` accepts an optional `album_id` to resolve a specific Deezer album for an existing item (used by the bulk-review "resolve" flow).
 
@@ -74,7 +74,15 @@ When a fetch source finds multiple plausible matches, the backend raises `HTTPEx
 
 `POST /api/bulk/games` and `POST /api/bulk/music` no longer treat an ambiguous (409) match as a hard failure. Instead they create a minimal item (title/platform or title/artist only, no metadata/art) and return `{status: "needs_review", id, title, error, candidates}` for that line, where `candidates` is a short ranked list (limit 5) from `rank_launchbox_search_results` / `rank_deezer_search_results`. The admin UI displays these with a "resolve" action per candidate that applies the chosen match to the already-created item without needing to re-run the upload.
 
-Note: `fetch_discogs_price_data` (the existing top-12 aggregation into standard/limited buckets) was left completely unchanged. The new `search_discogs_release_candidates`/`fetch_discogs_release_price_data` functions are separate, parallel implementations built specifically for the picker/explicit-selection use case.
+`fetch_discogs_price_data` no longer averages unrelated pressings: multiple plausible matches return HTTP 409 and require release selection. Discogs needs a backend token. No provider guide/asking value is reported as a verified sold range or historical percentage change.
+
+### Vinyl pressing workflow
+
+- `POST /api/music/releases/search` accepts `{title, artist, source}`; source is `musicbrainz` (default) or `discogs`. Results include release ID, date, country and pressing disambiguation.
+- `POST /api/music/releases/data` accepts `{release_id, source}` and returns release metadata, labeled track listing, source URL and front-cover candidates without persisting anything.
+- MusicBrainz artwork comes only from the selected Cover Art Archive release ID and must be an approved front image. HTTP 404 means explicitly missing artwork, not permission to substitute another pressing.
+- Both album editors require an explicit **Apply release to draft**, retain the physical-copy title and personal notes, and persist the release link in Overview when saved.
+- Provider requests share bounded caching and throttling. Refusals/rate limits are surfaced and trigger a cooldown; Discogs challenge-scraping fallback is removed.
 
 ## TheCoverProject Spine-Cropping Feasibility (Analysis Only)
 

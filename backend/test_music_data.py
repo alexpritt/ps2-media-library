@@ -3,6 +3,7 @@ from unittest.mock import patch
 from datetime import datetime, timezone
 
 import main
+import music_releases
 import requests
 from fastapi import HTTPException
 
@@ -18,6 +19,67 @@ class FakeResponse:
     def raise_for_status(self):
         if self.status_code >= 400:
             raise HTTPException(status_code=self.status_code, detail="request failed")
+
+
+class VinylReleaseTests(unittest.TestCase):
+    release_id = "f31f2430-2d53-45f5-9c2c-bd83ea57e48a"
+    release = {
+        "title": "Discovery", "date": "2021", "country": "US",
+        "disambiguation": "limited blue vinyl", "artist-credit": [{"name": "Daft Punk"}],
+        "media": [{"format": "Vinyl", "tracks": [{"title": "One More Time"}]}],
+    }
+
+    def test_selected_release_uses_only_approved_front_art_and_track_listing(self):
+        def get(url, **kwargs):
+            if "musicbrainz.org" in url:
+                return FakeResponse(self.release)
+            self.assertIn(self.release_id, url)
+            return FakeResponse({"images": [
+                {"front": False, "approved": True, "image": "https://example.com/back.jpg"},
+                {"front": True, "approved": False, "image": "https://example.com/unapproved.jpg"},
+                {"front": True, "approved": True, "image": "https://example.com/front.jpg", "thumbnails": {"500": "https://example.com/front-500.jpg"}},
+            ]})
+        result = music_releases.fetch_release(self.release_id, "musicbrainz", get)
+        self.assertEqual(result["images"], ["https://example.com/front-500.jpg"])
+        self.assertIn("limited blue vinyl", result["notes"])
+        self.assertIn("Track listing:\n1. One More Time", result["notes"])
+        self.assertIn(self.release_id, result["source_url"])
+
+    def test_missing_release_art_is_explicit_not_base_album_fallback(self):
+        response = requests.Response()
+        response.status_code = 404
+        with patch.object(main, "pricing_get", side_effect=[
+            FakeResponse(self.release), requests.HTTPError(response=response),
+        ]) as get:
+            result = music_releases.fetch_release(self.release_id, "musicbrainz", get)
+        self.assertEqual(result["images"], [])
+        self.assertIn("specific release", result["status_note"])
+        self.assertEqual(get.call_count, 2)
+
+    def test_invalid_release_id_does_not_request_arbitrary_urls(self):
+        with patch.object(main, "pricing_get") as get:
+            with self.assertRaises(HTTPException) as caught:
+                music_releases.fetch_release("../other", "musicbrainz", get)
+        self.assertEqual(caught.exception.status_code, 400)
+        get.assert_not_called()
+
+    def test_release_search_includes_pressing_disambiguation(self):
+        with patch.object(main, "pricing_get", return_value=FakeResponse({"releases": [
+            {"id": self.release_id, "title": "Discovery", "date": "2021", "country": "US", "disambiguation": "blue vinyl"},
+        ]})) as get:
+            result = music_releases.search_releases("Discovery", "Daft Punk", "musicbrainz", get)
+        self.assertEqual(result[0]["edition"], "blue vinyl")
+        self.assertIn("format:vinyl", get.call_args.kwargs["params"]["query"])
+        self.assertEqual(main.metadata_lookup_title("Discovery [Limited Blue Vinyl]"), "Discovery")
+
+    def test_digital_track_listing_fills_blank_notes_but_preserves_existing_pressing_notes(self):
+        with patch.object(main, "fetch_music_album_data", return_value={"notes": "Digital-release track listing (Deezer):\n1. Track", "status_note": "Digital release"}):
+            blank = main.MediaItem(title="Album", artist="Artist", category="Music", genre="")
+            main.process_fetch_tool_music_item(blank, "details", False)
+            self.assertIn("Digital-release", blank.notes)
+            owned = main.MediaItem(title="Album", artist="Artist", category="Music", genre="", notes="Selected physical pressing")
+            main.process_fetch_tool_music_item(owned, "all", True)
+            self.assertEqual(owned.notes, "Selected physical pressing")
 
 
 class DeezerMusicDataTests(unittest.TestCase):

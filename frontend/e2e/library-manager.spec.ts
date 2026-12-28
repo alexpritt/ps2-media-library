@@ -1,6 +1,11 @@
 import { test, expect } from '@playwright/test';
 
 async function loginAsAdminInLibrary(page: import('@playwright/test').Page) {
+  await page.route('**/api/launchbox/search', route => route.fulfill({ json: { results: [] } }));
+  await page.route('**/api/media', route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    return route.continue({ postData: JSON.stringify({ ...route.request().postDataJSON(), price_data_json: '{}' }) });
+  });
   await page.goto('/');
   await page.locator('.boot-screen').press('Space');
   await page.locator('.boot-option', { hasText: 'Games' }).click();
@@ -14,6 +19,107 @@ async function loginAsAdminInLibrary(page: import('@playwright/test').Page) {
   // Close the hub overlay so the "Add Game" toolbar button (rendered outside
   // the admin overlay, only on stage === 'library') is clickable.
   await page.locator('.admin-panel .popup-close').click();
+}
+
+test('game search invalidates shortened queries and supports keyboard selection', async ({ page }) => {
+  await loginAsAdminInLibrary(page);
+  let release = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/launchbox/search', async route => {
+    const { title } = route.request().postDataJSON();
+    if (title === 'Stale') await gate;
+    await route.fulfill({ json: { results: [{
+      title: title === 'Stale' ? 'Stale Result' : 'God of War',
+      platform: 'PlayStation 2', launchbox_url: 'https://gamesdb.launchbox-app.com/games/details/5273',
+    }] } });
+  });
+  await page.route('**/api/launchbox/game-data', route => route.fulfill({ json: { title: 'God of War', data_source: 'launchbox' } }));
+  await page.getByRole('button', { name: 'Add Game' }).click();
+  const input = page.locator('#admin-item-title');
+  try {
+    const stale = page.waitForRequest('**/api/launchbox/search');
+    await input.fill('Stale');
+    await stale;
+    await input.fill('S');
+    release();
+    await expect(page.getByRole('option', { name: /Stale Result/ })).toHaveCount(0);
+    await input.fill('God of War [Disc Only]');
+    await expect(page.getByRole('option', { name: /God of War/ })).toBeVisible();
+    await input.press('ArrowDown');
+    await expect(page.getByRole('option', { name: /God of War/ })).toHaveAttribute('aria-selected', 'true');
+    await input.press('Enter');
+    await expect(input).toHaveValue('God of War [Disc Only]');
+    await expect(page.locator('.admin-status')).toContainText('Game data loaded');
+  } finally {
+    release();
+  }
+});
+
+for (const wishlist of [false, true]) {
+  test(`vinyl pressing selection preserves titles and updates only the ${wishlist ? 'wish list' : 'owned'} draft`, async ({ page }) => {
+    const releaseId = 'f31f2430-2d53-45f5-9c2c-bd83ea57e48a';
+    const sourceUrl = `https://musicbrainz.org/release/${releaseId}`;
+    const image = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>';
+    await page.route('**/api/deezer/search', route => route.fulfill({ json: { results: [] } }));
+    await page.route('**/api/music/releases/search', route => route.fulfill({ json: { results: [{
+      release_id: releaseId, title: 'Discovery', artist: 'Daft Punk', date: '2021', country: 'US',
+      edition: 'Limited blue vinyl', source: 'musicbrainz',
+    }] } }));
+    await page.route('**/api/music/releases/data', route => route.fulfill({ json: {
+      title: 'Discovery', artist: 'Daft Punk', genre: 'Electronic', release_date: '2021-01-01',
+      year_released: 2021, notes: `Release: ${sourceUrl}\nLimited blue vinyl\nTrack listing:\n1. One More Time`,
+      images: [image], source_url: sourceUrl, status_note: '',
+    } }));
+    let savedId: number | undefined;
+    let writes = 0;
+    page.on('request', request => { if (request.url().endsWith('/api/media') && request.method() === 'POST') writes += 1; });
+    await page.route('**/api/media', route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      return route.continue({ postData: JSON.stringify({ ...route.request().postDataJSON(), price_data_json: '{}' }) });
+    });
+    const login = await page.request.post('/api/admin/login', { data: { password: 'test-admin-password' } });
+    const headers = { Authorization: `Bearer ${(await login.json()).token}` };
+    try {
+      await page.goto('/');
+      await page.locator('.boot-screen').press('Space');
+      await page.getByRole('button', { name: 'Music', exact: true }).click();
+      await page.locator('.admin-launch').click();
+      await page.locator('#admin-password').fill('test-admin-password');
+      await page.getByRole('button', { name: 'Log In' }).click();
+      await expect(page.locator('.admin-hub-card').first()).toBeVisible();
+      await page.locator('.admin-panel .popup-close').click();
+      if (wishlist) await page.getByRole('button', { name: 'Show Music Wish List' }).click();
+      await page.getByRole('button', { name: 'Add Album' }).click();
+      await page.locator('#admin-item-title').fill('Discovery [Limited Blue Vinyl]');
+      await page.locator('#admin-artist').fill('Daft Punk');
+      await page.locator('#admin-notes').fill('My copy is signed.');
+      await page.getByRole('button', { name: 'Search vinyl releases' }).click();
+      await page.locator('.release-results').getByRole('button', { name: /Limited blue vinyl/ }).click();
+      await page.getByRole('button', { name: 'Apply release to draft' }).click();
+      await expect(page.locator('#admin-item-title')).toHaveValue('Discovery [Limited Blue Vinyl]');
+      await expect(page.locator('#admin-notes')).toHaveValue(`My copy is signed.\n\nRelease: ${sourceUrl}\nLimited blue vinyl\nTrack listing:\n1. One More Time`);
+      expect(writes).toBe(0);
+      if (!wishlist) {
+        const creation = page.waitForResponse(response => response.url().endsWith('/api/media') && response.request().method() === 'POST');
+        await page.getByRole('button', { name: 'Create Item', exact: true }).click();
+        const response = await creation;
+        expect(response.ok()).toBeTruthy();
+        const saved = await response.json();
+        savedId = saved.id;
+        expect(saved).toMatchObject({ title: 'Discovery [Limited Blue Vinyl]', cover_image: image, year_released: 2021 });
+        expect(saved.notes).toContain(sourceUrl);
+      } else {
+        await page.getByRole('button', { name: 'Create Wish List Item' }).click();
+        await expect(page.locator('.admin-status')).toBeVisible();
+        await page.locator('.admin-panel .popup-close').click();
+        await page.getByRole('button', { name: 'Open Discovery [Limited Blue Vinyl]' }).click();
+        await expect(page.locator('.details-screen')).toContainText('My copy is signed.');
+        expect(writes).toBe(0);
+      }
+    } finally {
+      if (savedId) await page.request.delete(`/api/media/${savedId}`, { headers });
+    }
+  });
 }
 
 test('admin can create, find, and delete a game entry', async ({ page }) => {

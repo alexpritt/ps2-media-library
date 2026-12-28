@@ -13,9 +13,19 @@ Small freeware-style app for managing a physical game and music collection.
 - Completed bulk wish-list transfers remove only entries that were successfully added, even when titles match.
 - Transfers retain entries changed during the request when the change is detected; review the library before retrying them.
 - Unconfirmed bulk transfers and wish-list storage failures are reported so the library can be checked before retrying.
-- Metadata + artwork helpers (games: LaunchBox -> IGDB -> Libretro, music: Deezer)
+- Metadata + artwork helpers (games: LaunchBox -> IGDB -> Libretro, music: MusicBrainz/Cover Art Archive, optional Discogs, and Deezer)
 
 ## Recent Updates
+
+Unfinished follow-up work is tracked in [TODO.md](TODO.md).
+
+- Game and album title suggestions support keyboard and touch selection, report provider failures, and discard results from outdated queries. Bracketed game-copy labels and manually entered album editions are preserved.
+- Both owned and wish-list album editors include **Find your vinyl pressing**. Search releases, inspect the date/country/edition, verify the source, and explicitly apply that release's artwork and track listing to the draft before saving. Existing personal notes are retained; the release URL is recorded in Overview. Missing pressing artwork never silently falls back to another edition.
+- Public PriceCharting product pages supply game guide values, with exact product URLs supported under **Show Alternatives**. Requests are serialized, spaced at least three seconds apart by default, cached for an hour (32 responses, 2 MiB each), and paused for five minutes after provider refusals or rate limits. No subscription, challenge bypass, or automatic retry is used. Public search can still be blocked; use a verified product URL or enter metadata manually.
+- Discogs music pricing requires a backend `DISCOGS_USER_TOKEN` and represents the **lowest asking price**, not sold prices. Multiple pressings require explicit selection rather than averaging unrelated editions. Guide/asking values do not fabricate sold ranges or historical movement; **Condition Premium** compares current conditions only.
+- Libraries support horizontal drag/swipe pagination alongside arrow buttons, retaining page bounds, normal item clicks, vertical scrolling and browser history. Quicker staggered entries and horizontally centered vinyl pop-outs support keyboard focus as well as hover.
+- Reduced-motion preferences disable decorative animation and skip video playback. Unavailable boot video falls back to a procedural, PS2-inspired menu background with usable library choices; an explicit Skip intro button remains available.
+- Browser regression tests now run in both Chromium and Firefox.
 
 - Fetch lookups use LaunchBox's current path-based search, require the requested console and sequel number, and retry physical-copy labels against the base title. Album lookups omit physical edition labels without renaming stored copies.
 - Deezer can return multiple releases of the same album. For a multiple-match error, open the album editor and select a release from the album search suggestions; the app does not guess a release.
@@ -24,7 +34,7 @@ Small freeware-style app for managing a physical game and music collection.
 - 💰 **Pricing system** — per-item price data fetched from PriceCharting (games: Loose / CIB / New) and Discogs (music: Standard / Limited Ed.); prices stored in `price_data_json` on each MediaItem with `price_last_fetched_at` timestamp. Background auto-refresh every 6 hours (configurable).
 - 🛠️ **Fetch Tools** — Admin Hub fetch tools cover Game Art, Game Details, Game Price, Album Art, Album Details, and Album Price. Each tool supports "Fetch Empty Only" or "Re-fetch All"; game tools can target all libraries + wish list or a single console library; live progress, status, and error display are included.
 - 💲 **Collection cost icons** — dollar icon in console-select toolbar shows total CIB value of all owned games (all platforms, no wish lists); library toolbar icon shows CIB or Standard-edition total for the current view. Hover to reveal the label.
-- 📋 **Details popup overhaul** — compact, readable tags; larger scrollable description section; price container pushed to the bottom with balanced spacing; expanded price section shows AVERAGE / AVERAGE CHANGE / SOLD RANGE as matching label-value stacked rows; Fetch Price Data controls and progress/status bar moved below metrics.
+- 📋 **Details popup overhaul** — compact, readable tags; larger scrollable description section; price container pushed to the bottom with balanced spacing; expanded pricing distinguishes guide/asking values, condition premiums and unavailable verified sold ranges.
 - ⭐ Simplified game ratings into a single star value, improved fallback behavior, and made the selected rating always visible in detail popups.
 - 🌙 Added dark mode toggle polish with smooth background/fog transitions and fixed persistence in popup/detail views.
 - 🧰 Expanded admin game workflow with manual LaunchBox URL fetch support and clearer fetch labeling.
@@ -99,17 +109,20 @@ npm run check
 npm run build
 ```
 
-For browser tests, run `npm run test:e2e` from `frontend`. They use a temporary database and dedicated ports 14765 and 18765; the run stops if either port is already in use. Test results are kept in unique `frontend/test-results` subdirectories. The repository-level `.venv` must have the backend dependencies installed.
+For browser tests, run `npm run test:e2e` from `frontend`. Install missing browser binaries with `npx playwright install chromium firefox`. Use `-- --project=firefox` or `-- --project=chromium` for a single browser. Tests use a temporary database and dedicated ports 14765 and 18765; the run stops if either port is already in use. Test results are kept in unique `frontend/test-results` subdirectories. The repository-level `.venv` must have the backend dependencies installed.
 
 ## Environment Notes
 
 - Local dev uses the Vite proxy automatically. To point the dev server at a different backend, set `VITE_API_PROXY_TARGET`.
 - Set admin auth via `ADMIN_PASSWORD` or `ADMIN_PASSWORD_HASH`.
 - Optional boot intro sources: `VITE_BOOT_INTRO_SRC` (full intro) and `VITE_BOOT_MOBILE_SRC` (lighter mobile fallback)
+- Optional `DISCOGS_USER_TOKEN`: a personal Discogs API token, configured on the backend only. It is sent only to `api.discogs.com`, never to PriceCharting, MusicBrainz or artwork hosts. Do not commit tokens or enter them into item forms.
+- MusicBrainz and Cover Art Archive require no token, but remain subject to provider availability and rate limits. They describe a specific release, not guaranteed coverage of every limited pressing. Deezer supplies digital-release metadata and track listings, not physical-edition descriptions or verified limited-vinyl covers.
+- `PRICE_MIN_REQUEST_INTERVAL` controls provider spacing (default 3 seconds; never below 1 second). Cache/throttle state is per backend process; keep one worker or coordinate externally before scaling workers.
 
 If `VITE_BOOT_INTRO_SRC` is not set, the frontend falls back to the hosted R2 intro at `https://media.theavenoircollection.com/ps2-intro.mov`.
 
-Set `VITE_BOOT_MOBILE_SRC` to a smaller MP4 (for example `https://media.theavenoircollection.com/ps2-intro720.mp4`) so mobile and constrained-network clients can avoid stalling on the full intro.
+Set `VITE_BOOT_MOBILE_SRC` to an existing, verified H.264/AAC MP4 so mobile and Firefox clients can avoid unsupported MOV codecs. The previously documented hosted 720p/1080p MP4 examples currently return 404; do not use them until uploaded and verified. No video assets are generated or uploaded by this change.
 
 ## Deploy
 

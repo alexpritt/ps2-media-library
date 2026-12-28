@@ -29,6 +29,10 @@ export default defineConfig({
   workers: 1,
   retries: 0,
   reporter: 'list',
+  projects: [
+    { name: 'chromium', use: { browserName: 'chromium' } },
+    { name: 'firefox', use: { browserName: 'firefox' } },
+  ],
   use: {
     baseURL: `http://127.0.0.1:${frontendPort}`,
     trace: 'retain-on-failure',

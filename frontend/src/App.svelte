@@ -5,6 +5,7 @@
   import { cubicOut } from 'svelte/easing';
   import type { MediaItem, EditableSystem } from './types';
   import { createLocalWishlistStore } from './localWishlist';
+  import MusicReleasePicker, { type MusicReleaseData } from './MusicReleasePicker.svelte';
   import type { LocalWishlistConflict, LocalWishlistDocument, LocalWishlistEntry } from './localWishlist';
 
   type Stage = 'boot' | 'console' | 'library' | 'details';
@@ -416,6 +417,8 @@
   let launchboxTitleSuggestionsBusy = false;
   let launchboxTitleSuggestionsTimer: ReturnType<typeof setTimeout> | null = null;
   let launchboxTitleSuggestionsRequestId = 0;
+  let titleSuggestionsError = '';
+  let titleSuggestionIndex = -1;
   let musicFetchBusy = false;
   let musicFetchError = '';
   let musicAlbumSuggestions: Array<{ title: string; artist: string; album_id: number; cover: string }> = [];
@@ -428,6 +431,7 @@
   let priceAlternativesError = '';
   let priceAlternatives: Array<Record<string, any>> = [];
   let priceAlternativesKind: 'game' | 'music' = 'game';
+  let manualPriceSource = '';
   let launchboxArtPickerOpen = false;
   let launchboxArtPickerBusy = false;
   let launchboxArtPickerError = '';
@@ -2440,7 +2444,7 @@
 
   function popupOverlayTransition(_node: Element): TransitionConfig {
     return {
-      duration: 190,
+      duration: reducedMotion ? 0 : 190,
       easing: cubicOut,
       css: (t) => `opacity: ${t};`,
     };
@@ -2448,7 +2452,7 @@
 
   function popupPanelTransition(_node: Element): TransitionConfig {
     return {
-      duration: 220,
+      duration: reducedMotion ? 0 : 220,
       easing: cubicOut,
       css: (t) => {
         const scale = 0.97 + (0.03 * t);
@@ -2558,9 +2562,86 @@
     return media.slice(start, start + itemsPerPage);
   }
 
+  let pageDirection = 0;
+  let reducedMotion = false;
+
   function setPage(nextPage: number) {
-    page = Math.max(0, Math.min(activeStageTotalPages - 1, nextPage));
+    const next = Math.max(0, Math.min(activeStageTotalPages - 1, nextPage));
+    if (next === page) return;
+    pageDirection = Math.sign(next - page);
+    page = next;
     history.pushState(currentHistoryState(), '');
+  }
+
+  function libraryPagination(node: HTMLElement) {
+    let gesture: { id: number; x: number; y: number; dragging: boolean } | null = null;
+    let suppressClickUntil = 0;
+    const reset = () => {
+      if (gesture && node.hasPointerCapture(gesture.id)) node.releasePointerCapture(gesture.id);
+      gesture = null;
+      node.classList.remove('dragging');
+      node.style.removeProperty('--page-drag');
+    };
+    const down = (event: PointerEvent) => {
+      if (!event.isPrimary || event.button !== 0 || libraryLoading || filteredTotalPages < 2) return;
+      suppressClickUntil = 0;
+      gesture = { id: event.pointerId, x: event.clientX, y: event.clientY, dragging: false };
+    };
+    const move = (event: PointerEvent) => {
+      if (!gesture || gesture.id !== event.pointerId) return;
+      const dx = event.clientX - gesture.x;
+      const dy = event.clientY - gesture.y;
+      if (!gesture.dragging && Math.abs(dy) > 12 && Math.abs(dy) >= Math.abs(dx)) {
+        reset();
+        return;
+      }
+      if (!gesture.dragging && Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+        gesture.dragging = true;
+        node.setPointerCapture(event.pointerId);
+        node.classList.add('dragging');
+      }
+      if (!gesture.dragging) return;
+      event.preventDefault();
+      suppressClickUntil = performance.now() + 500;
+      node.style.setProperty('--page-drag', `${Math.max(-70, Math.min(70, dx * 0.3))}px`);
+    };
+    const up = (event: PointerEvent) => {
+      if (!gesture || gesture.id !== event.pointerId) return;
+      const dx = event.clientX - gesture.x;
+      const dy = event.clientY - gesture.y;
+      if (gesture.dragging) {
+        suppressClickUntil = performance.now() + 500;
+        if (Math.abs(dx) >= Math.max(48, node.clientWidth * 0.1) && Math.abs(dx) > Math.abs(dy) * 1.4) {
+          setPage(page + (dx < 0 ? 1 : -1));
+        }
+      }
+      reset();
+    };
+    const cancel = (event: PointerEvent) => {
+      if (gesture?.id === event.pointerId) reset();
+    };
+    const click = (event: MouseEvent) => {
+      if (event.detail > 0 && performance.now() < suppressClickUntil) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    };
+    const drag = (event: DragEvent) => event.preventDefault();
+    node.addEventListener('pointerdown', down);
+    node.addEventListener('pointermove', move);
+    node.addEventListener('pointerup', up);
+    node.addEventListener('pointercancel', cancel);
+    node.addEventListener('click', click, true);
+    node.addEventListener('dragstart', drag);
+    return { destroy() {
+      reset();
+      node.removeEventListener('pointerdown', down);
+      node.removeEventListener('pointermove', move);
+      node.removeEventListener('pointerup', up);
+      node.removeEventListener('pointercancel', cancel);
+      node.removeEventListener('click', click, true);
+      node.removeEventListener('dragstart', drag);
+    } };
   }
 
   function handleIconMove(event: MouseEvent) {
@@ -2646,15 +2727,17 @@
   }
 
   function itemDelay(index: number) {
+    if (reducedMotion) return 0;
     const column = index % 5;
     const row = Math.floor(index / 5);
-    return row * 150 + column * 80;
+    return row * 70 + column * 45;
   }
 
   function consoleDelay(index: number) {
+    if (reducedMotion) return 0;
     const column = index % 5;
     const row = Math.floor(index / 5);
-    return row * 150 + column * 85;
+    return row * 80 + column * 50;
   }
 
   function iconInitials(title: string) {
@@ -2761,8 +2844,9 @@
     try {
       const parsed = JSON.parse(item.price_data_json) as Record<string, unknown>;
       const average = (parsed?.average ?? {}) as Record<string, unknown>;
-      const soldRange = (parsed?.sold_range ?? {}) as Record<string, unknown>;
-      const soldRangeByCondition = (parsed?.sold_range_by_condition ?? {}) as Record<string, Record<string, number>>;
+      const hasVerifiedSales = parsed.source !== 'pricecharting' && parsed.source !== 'discogs';
+      const soldRange = (hasVerifiedSales ? parsed?.sold_range ?? {} : {}) as Record<string, unknown>;
+      const soldRangeByCondition = (hasVerifiedSales ? parsed?.sold_range_by_condition ?? {} : {}) as Record<string, Record<string, number>>;
 
       const loose = (average.loose ?? {}) as Record<string, unknown>;
       const cib = (average.cib ?? {}) as Record<string, unknown>;
@@ -3539,6 +3623,26 @@
     priceAlternativesOpen = false;
     priceAlternatives = [];
     priceAlternativesError = '';
+    manualPriceSource = '';
+  }
+
+  async function applyManualPriceSource() {
+    const value = manualPriceSource.trim();
+    priceAlternativesError = '';
+    if (priceAlternativesKind === 'game') {
+      if (!/^https:\/\/www\.pricecharting\.com\/game\/[a-z0-9-]+\/[a-z0-9-]+\/?(?:\?.*)?$/.test(value)) {
+        priceAlternativesError = 'Enter an HTTPS www.pricecharting.com/game/… product URL.';
+        return;
+      }
+      await applyPriceAlternative({ product_url: value });
+    } else {
+      const id = value.match(/^(?:https:\/\/www\.discogs\.com\/release\/)?([1-9]\d*)(?:-[^/?#]+)?\/?$/)?.[1];
+      if (!id || !Number.isSafeInteger(Number(id))) {
+        priceAlternativesError = 'Enter a positive Discogs release ID or https://www.discogs.com/release/… URL.';
+        return;
+      }
+      await applyPriceAlternative({ release_id: Number(id) });
+    }
   }
 
   async function openPriceAlternatives() {
@@ -3554,6 +3658,7 @@
     priceAlternativesBusy = true;
     priceAlternativesError = '';
     priceAlternatives = [];
+    manualPriceSource = '';
 
     try {
       const endpoint = priceAlternativesKind === 'game' ? '/api/pricing/game-candidates' : '/api/pricing/music-candidates';
@@ -4655,7 +4760,7 @@
 
       adminForm = {
         ...adminForm,
-        title: data?.title ?? adminForm.title,
+        title: /\[[^\]]+\]\s*$/.test(adminForm.title) ? adminForm.title : data?.title ?? adminForm.title,
         // Keep the selected platform from the form to avoid dropdown mismatches
         // when LaunchBox returns labels that do not exist in local console options.
         platform: adminForm.platform,
@@ -4692,9 +4797,7 @@
     launchboxTitleSuggestions = [];
   }
 
-  async function searchLaunchboxTitleSuggestions(query: string) {
-    launchboxTitleSuggestionsRequestId += 1;
-    const requestId = launchboxTitleSuggestionsRequestId;
+  async function searchLaunchboxTitleSuggestions(query: string, requestId = ++launchboxTitleSuggestionsRequestId) {
     launchboxTitleSuggestionsBusy = true;
     try {
       const platform = ((adminForm.platform ?? '').trim() || (selectedConsole ?? '').trim());
@@ -4704,16 +4807,18 @@
         body: JSON.stringify({ title: query, platform: platform || null }),
       });
       if (requestId !== launchboxTitleSuggestionsRequestId) return;
+      const data = await response.json();
+      if (requestId !== launchboxTitleSuggestionsRequestId) return;
       if (!response.ok) {
-        launchboxTitleSuggestions = [];
-        return;
+        throw new Error(typeof data.detail === 'string' ? data.detail : `Game search failed (${response.status}).`);
       }
-      const data = await response.json().catch(() => null);
       launchboxTitleSuggestions = Array.isArray(data?.results) ? data.results : [];
       launchboxTitleSuggestionsOpen = launchboxTitleSuggestions.length > 0;
-    } catch {
+      if (!launchboxTitleSuggestions.length) titleSuggestionsError = 'No games found. Refine the title or enter details manually.';
+    } catch (error) {
       if (requestId === launchboxTitleSuggestionsRequestId) {
         launchboxTitleSuggestions = [];
+        titleSuggestionsError = error instanceof Error ? error.message : 'Game search failed.';
       }
     } finally {
       if (requestId === launchboxTitleSuggestionsRequestId) {
@@ -4727,6 +4832,14 @@
   const LAUNCHBOX_TITLE_BLUR_CLOSE_DELAY_MS = 150;
 
   function handleAdminTitleInput() {
+    const gameRequestId = ++launchboxTitleSuggestionsRequestId;
+    const musicRequestId = ++musicAlbumSuggestionsRequestId;
+    closeLaunchboxTitleSuggestions();
+    closeMusicAlbumSuggestions();
+    launchboxTitleSuggestionsBusy = false;
+    musicAlbumSuggestionsBusy = false;
+    titleSuggestionsError = '';
+    titleSuggestionIndex = -1;
     if (launchboxTitleSuggestionsTimer) {
       clearTimeout(launchboxTitleSuggestionsTimer);
       launchboxTitleSuggestionsTimer = null;
@@ -4754,12 +4867,14 @@
     }
 
     if (section === 'games') {
+      launchboxTitleSuggestionsBusy = true;
       launchboxTitleSuggestionsTimer = setTimeout(() => {
-        searchLaunchboxTitleSuggestions(query);
+        searchLaunchboxTitleSuggestions(query, gameRequestId);
       }, LAUNCHBOX_TITLE_DEBOUNCE_MS);
     } else if (section === 'music') {
+      musicAlbumSuggestionsBusy = true;
       musicAlbumSuggestionsTimer = setTimeout(() => {
-        searchMusicAlbumSuggestions(query);
+        searchMusicAlbumSuggestions(query, musicRequestId);
       }, LAUNCHBOX_TITLE_DEBOUNCE_MS);
     }
   }
@@ -4778,13 +4893,45 @@
   function handleAdminTitleBlur() {
     // Delay closing so a click on a suggestion registers before the dropdown unmounts.
     setTimeout(() => {
+      if (document.activeElement?.closest('.admin-title-autocomplete')) return;
       launchboxTitleSuggestionsOpen = false;
       musicAlbumSuggestionsOpen = false;
     }, LAUNCHBOX_TITLE_BLUR_CLOSE_DELAY_MS);
   }
 
+  function handleTitleSearchKeydown(event: KeyboardEvent) {
+    if (event.key === 'Escape') {
+      launchboxTitleSuggestionsRequestId += 1;
+      musicAlbumSuggestionsRequestId += 1;
+      if (launchboxTitleSuggestionsTimer) clearTimeout(launchboxTitleSuggestionsTimer);
+      if (musicAlbumSuggestionsTimer) clearTimeout(musicAlbumSuggestionsTimer);
+      closeLaunchboxTitleSuggestions();
+      closeMusicAlbumSuggestions();
+      launchboxTitleSuggestionsBusy = musicAlbumSuggestionsBusy = false;
+      return;
+    }
+    const count = launchboxTitleSuggestionsOpen ? launchboxTitleSuggestions.length
+      : musicAlbumSuggestionsOpen ? musicAlbumSuggestions.length : 0;
+    if (!count) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      titleSuggestionIndex = (titleSuggestionIndex + (event.key === 'ArrowDown' ? 1 : count - 1) + count) % count;
+    } else if (event.key === 'Enter' && titleSuggestionIndex >= 0) {
+      event.preventDefault();
+      if (launchboxTitleSuggestionsOpen) void selectLaunchboxTitleSuggestion(launchboxTitleSuggestions[titleSuggestionIndex]);
+      else void selectMusicAlbumSuggestion(musicAlbumSuggestions[titleSuggestionIndex]);
+    }
+  }
+
   async function selectLaunchboxTitleSuggestion(suggestion: { title: string; platform: string; launchbox_url: string }) {
-    adminForm = { ...adminForm, title: suggestion.title };
+    launchboxTitleSuggestionsRequestId += 1;
+    launchboxTitleSuggestionsBusy = false;
+    titleSuggestionsError = '';
+    const matchingSystem = editableSystems.find((system) =>
+      launchboxPlatformCandidates(system.name).some((platform) => normalizeConsoleKey(platform) === normalizeConsoleKey(suggestion.platform))
+    );
+    const copyLabel = adminForm.title.match(/\[[^\]]+\]\s*$/)?.[0];
+    adminForm = { ...adminForm, title: suggestion.title + (copyLabel ? ` ${copyLabel}` : ''), platform: matchingSystem?.name ?? adminForm.platform };
     closeLaunchboxTitleSuggestions();
     await fetchLaunchBoxGameData(suggestion.launchbox_url);
   }
@@ -4840,17 +4987,18 @@
       const nextGenre = typeof data?.genre === 'string' ? data.genre.trim() : '';
       adminForm = {
         ...adminForm,
-        title: data?.title ?? adminForm.title,
+        title: adminForm.title || data?.title || '',
         artist: data?.artist ?? adminForm.artist,
         musicGenre: nextGenre || adminForm.musicGenre,
         release_date: normalizeDateForInput(data?.release_date) || adminForm.release_date,
         year_released: data?.year_released ? String(data.year_released) : adminForm.year_released,
         cover_image: data?.coverImage ?? adminForm.cover_image,
+        notes: adminForm.notes || data?.notes || '',
       };
       if (nextGenre) {
         adminMusicGenreChoice = nextGenre;
       }
-      adminMessage = 'Music data loaded from Deezer.';
+      adminMessage = data?.status_note || 'Music data loaded from Deezer.';
     } catch {
       musicFetchError = 'Could not fetch music data from Deezer.';
     } finally {
@@ -4863,9 +5011,7 @@
     musicAlbumSuggestions = [];
   }
 
-  async function searchMusicAlbumSuggestions(query: string) {
-    musicAlbumSuggestionsRequestId += 1;
-    const requestId = musicAlbumSuggestionsRequestId;
+  async function searchMusicAlbumSuggestions(query: string, requestId = ++musicAlbumSuggestionsRequestId) {
     musicAlbumSuggestionsBusy = true;
     try {
       const artist = (adminForm.artist ?? '').trim();
@@ -4875,16 +5021,18 @@
         body: JSON.stringify({ title: query, artist: artist || null }),
       });
       if (requestId !== musicAlbumSuggestionsRequestId) return;
+      const data = await response.json();
+      if (requestId !== musicAlbumSuggestionsRequestId) return;
       if (!response.ok) {
-        musicAlbumSuggestions = [];
-        return;
+        throw new Error(typeof data.detail === 'string' ? data.detail : `Album search failed (${response.status}).`);
       }
-      const data = await response.json().catch(() => null);
       musicAlbumSuggestions = Array.isArray(data?.results) ? data.results : [];
       musicAlbumSuggestionsOpen = musicAlbumSuggestions.length > 0;
-    } catch {
+      if (!musicAlbumSuggestions.length) titleSuggestionsError = 'No albums found. Refine the title or enter details manually.';
+    } catch (error) {
       if (requestId === musicAlbumSuggestionsRequestId) {
         musicAlbumSuggestions = [];
+        titleSuggestionsError = error instanceof Error ? error.message : 'Album search failed.';
       }
     } finally {
       if (requestId === musicAlbumSuggestionsRequestId) {
@@ -4894,15 +5042,30 @@
   }
 
   async function selectMusicAlbumSuggestion(suggestion: { title: string; artist: string; album_id: number; cover: string }) {
+    musicAlbumSuggestionsRequestId += 1;
+    musicAlbumSuggestionsBusy = false;
+    titleSuggestionsError = '';
     adminForm = {
       ...adminForm,
-      title: suggestion.title,
+      title: adminForm.title || suggestion.title,
       artist: suggestion.artist || adminForm.artist,
     };
     closeMusicAlbumSuggestions();
     await fetchMusicAlbumData(suggestion.album_id);
   }
 
+  function applyMusicReleaseData(data: MusicReleaseData, image: string | null) {
+    adminForm = {
+      ...adminForm,
+      musicGenre: data.genre || adminForm.musicGenre,
+      release_date: normalizeDateForInput(data.release_date) || adminForm.release_date,
+      year_released: data.year_released ? String(data.year_released) : adminForm.year_released,
+      cover_image: image || adminForm.cover_image,
+      notes: adminForm.notes.includes(data.source_url) ? adminForm.notes
+        : [adminForm.notes.trim(), data.notes].filter(Boolean).join('\n\n'),
+    };
+    adminMessage = data.status_note || 'Selected release applied to draft. Review fields, then save.';
+  }
 
   function mediaHeaders() {
     return {
@@ -4982,7 +5145,7 @@
     await tick();
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     transitionOpacity = 1;
-    await sleep(1000);
+    await sleep(reducedMotion ? 0 : 1000);
 
     stage = 'boot';
     category = null;
@@ -5013,7 +5176,7 @@
 
   async function transitionTo(next: HistoryState, options: { fadeMs?: number; audioFadeMs?: number; zoomConsole?: string | null; zoomItemId?: number | null; replace?: boolean } = {}) {
     const fadeMs = options.fadeMs ?? ZOOM_TRANSITION_MS;
-    const half = Math.max(120, Math.floor(fadeMs / 2));
+    const half = reducedMotion ? 0 : Math.max(120, Math.floor(fadeMs / 2));
 
     isTransitioning = true;
     transitionOverlay = true;
@@ -5050,7 +5213,7 @@
     await sleep(half);
 
     transitionOpacity = 0;
-    await sleep(120);
+    await sleep(reducedMotion ? 0 : 120);
 
     transitionOverlay = false;
     isTransitioning = false;
@@ -5075,7 +5238,7 @@
     }
   }
 
-  async function loadMedia(nextCategory: Category | null = category, nextConsole: string | null = selectedConsole) {
+  async function loadMedia(nextCategory: Category | null = category, nextConsole: string | null = selectedConsole, resetPage = true) {
     const requestId = ++mediaLoadRequestId;
     libraryLoadError = '';
 
@@ -5122,13 +5285,15 @@
 
       media = applyLocalStarRatingOverrides(data);
       libraryLoading = false;
-      page = 0;
-      librarySearch = '';
-      librarySearchOpen = false;
-      libraryPlayersFilter = null;
-      playersDropdownOpen = false;
-      libraryStarFilter = null;
-      starDropdownOpen = false;
+      if (resetPage) {
+        page = 0;
+        librarySearch = '';
+        librarySearchOpen = false;
+        libraryPlayersFilter = null;
+        playersDropdownOpen = false;
+        libraryStarFilter = null;
+        starDropdownOpen = false;
+      }
     } catch (error) {
       if (requestId !== mediaLoadRequestId) return;
       console.error('Could not load library:', error);
@@ -5321,6 +5486,10 @@
   }
 
   async function queueBootStart() {
+    if (reducedMotion) {
+      revealBootOptions();
+      return;
+    }
     armBootRescueTimer();
     armBootPlaybackRetry();
     armBootHardFailTimer();
@@ -6372,6 +6541,16 @@
   }
 
   onMount(() => {
+    const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const updateMotion = () => {
+      reducedMotion = motionQuery.matches;
+      if (reducedMotion && stage === 'boot') {
+        bootVideoRef?.pause();
+        revealBootOptions();
+      }
+    };
+    updateMotion();
+    motionQuery.addEventListener('change', updateMotion);
     const savedToken = localStorage.getItem('ps2-admin-token');
     if (savedToken) {
       adminToken = savedToken;
@@ -6394,6 +6573,7 @@
     void loadGameWishlistFromServer().then(() => syncGameWishlistToServer());
 
     return () => {
+      motionQuery.removeEventListener('change', updateMotion);
       window.removeEventListener('popstate', handlePopState);
       window.removeEventListener('keydown', handleGlobalBootKeydown);
       window.removeEventListener('keydown', handleGlobalEscapeKeydown);
@@ -6439,7 +6619,7 @@
     bootTextVisible = stage !== 'boot';
 
     if (stage === 'library') {
-      void loadMedia();
+      void loadMedia(state.category, state.console, false);
     }
 
     if (stage === 'boot') {
@@ -6485,8 +6665,9 @@
     <video
       bind:this={bootVideoRef}
       class="boot-video"
+      class:boot-video--unavailable={bootError || reducedMotion}
       src={bootVideoSource}
-      autoplay
+      autoplay={!reducedMotion}
       preload={BOOT_VIDEO_PRELOAD}
       muted={bootMuted}
       playsinline
@@ -6556,6 +6737,13 @@
       <track kind="captions" srclang="en" label="English" src="/ps2-intro.en.vtt" />
     </video>
 
+    {#if bootError || reducedMotion}
+      <div class="boot-os-backdrop" aria-hidden="true">
+        {#each [44, 72, 36, 90, 58, 80] as height, index}
+          <span style="--tower-height: {height}%; --tower-index: {index};"></span>
+        {/each}
+      </div>
+    {/if}
     <div class="boot-vignette"></div>
     {#if transitionOverlay}
       <div class="transition-overlay" class:to-black={transitionToBlack} style="opacity: {transitionOpacity};" aria-hidden="true"></div>
@@ -6567,6 +6755,7 @@
 
     {#if !bootTextVisible}
       <div class="boot-skip-hint" transition:fade={{ duration: 600 }}>
+        <button type="button" class="boot-skip-button" on:click|stopPropagation={skipBootIntro}>Skip intro</button>
         <div>{bootSkipHintText}</div>
         <div class="boot-mute-hint">{bootMuteHintText}</div>
       </div>
@@ -6970,7 +7159,7 @@
           {/if}
         </div>
 
-        <div class="library-grid">
+        <div class="library-grid" use:libraryPagination style="--page-direction: {pageDirection};">
           {#key libraryGridKey}
             {#if libraryLoading}
               <div class="library-empty-state" role="status">
@@ -7062,9 +7251,10 @@
         {#if filteredTotalPages > 1}
           <div class="pager">
             <button type="button" on:click={() => setPage(page - 1)} disabled={page === 0} aria-label="Previous page">←</button>
-            <div class="pager-info">{page + 1} / {filteredTotalPages}</div>
+            <div class="pager-info" aria-live="polite">{page + 1} / {filteredTotalPages}</div>
             <button type="button" on:click={() => setPage(page + 1)} disabled={page >= filteredTotalPages - 1} aria-label="Next page">→</button>
           </div>
+          <p class="pagination-hint">Drag or swipe to turn the page</p>
         {/if}
       </section>
     {/if}
@@ -7240,7 +7430,7 @@
               <div class="details-price-body">
                 <div class="details-price-row">
                   <div class="details-price-metric">
-                    <p class="details-price-metric-label">AVERAGE</p>
+                    <p class="details-price-metric-label">{detailItem.category === 'Games' ? 'GUIDE VALUE' : 'ASKING PRICE ESTIMATE'}</p>
                     {#if detailItem.category === 'Games'}
                       <div class="details-price-conditions details-price-conditions--game">
                         <button type="button" class="price-chip price-chip--loose" on:click={() => openPriceSource(detailPriceData.averageLoose.url)}>
@@ -7273,7 +7463,8 @@
                   <div class="details-price-divider" aria-hidden="true"></div>
 
                   <div class="details-price-metric">
-                    <p class="details-price-metric-label">AVERAGE CHANGE</p>
+                    <p class="details-price-metric-label">CONDITION PREMIUM</p>
+                    <p class="details-price-last-fetch">Compared with {detailItem.category === 'Games' ? 'loose' : 'standard'}; not historical price movement.</p>
                     <div class="details-price-change-list">
                       {#each detailPriceChangeEntries(detailItem, detailPriceData) as cEntry, ci}
                         {#if ci > 0}
@@ -7295,6 +7486,7 @@
 
                   <div class="details-price-metric">
                     <p class="details-price-metric-label">SOLD RANGE</p>
+                    <p class="details-price-last-fetch">Unavailable unless verified sale records are supplied.</p>
                     {#if detailItem.category === 'Games'}
                       <div class="details-price-conditions details-price-conditions--game">
                         <div class="price-chip price-chip--loose">
@@ -7350,6 +7542,10 @@
                         <span>Pricing Alternatives</span>
                         <button type="button" class="details-price-alternatives-close" on:click={closePriceAlternatives} aria-label="Close alternatives">×</button>
                       </div>
+                      <label for="manual-price-source">{priceAlternativesKind === 'game' ? 'Public PriceCharting product URL' : 'Discogs release ID or URL'}</label>
+                      <input id="manual-price-source" type="text" bind:value={manualPriceSource} />
+                      <button type="button" disabled={detailPriceFetchBusy || !manualPriceSource.trim()} on:click={applyManualPriceSource}>Use exact pricing source</button>
+                      <p class="details-price-last-fetch">Public pages may be blocked. Discogs requires a backend token. Asking prices are not verified sale prices.</p>
                       {#if priceAlternativesError}
                         <p class="details-price-alternatives-error">{priceAlternativesError}</p>
                       {:else if !priceAlternativesBusy && priceAlternatives.length === 0}
@@ -8347,21 +8543,33 @@
                       placeholder="Title"
                       required
                       autocomplete="off"
+                      role="combobox"
+                      aria-autocomplete="list"
+                      aria-expanded={launchboxTitleSuggestionsOpen || musicAlbumSuggestionsOpen}
+                      aria-controls={launchboxTitleSuggestionsOpen ? 'game-title-results' : musicAlbumSuggestionsOpen ? 'music-title-results' : undefined}
+                      aria-activedescendant={titleSuggestionIndex >= 0 && (launchboxTitleSuggestionsOpen || musicAlbumSuggestionsOpen) ? `${launchboxTitleSuggestionsOpen ? 'game' : 'music'}-title-option-${titleSuggestionIndex}` : undefined}
                       on:input={handleAdminTitleInput}
+                      on:keydown={handleTitleSearchKeydown}
                       on:focus={handleAdminTitleFocus}
                       on:blur={handleAdminTitleBlur}
                     />
+                    {#if launchboxTitleSuggestionsBusy || musicAlbumSuggestionsBusy}<p role="status">Searching titles…</p>{/if}
+                    {#if titleSuggestionsError}<p role="alert">{titleSuggestionsError}</p>{/if}
                     {#if launchboxTitleSuggestionsOpen && (launchboxTitleSuggestions.length > 0 || launchboxTitleSuggestionsBusy)}
-                      <ul class="admin-title-suggestions">
+                      <ul id="game-title-results" class="admin-title-suggestions" role="listbox" aria-label="Game title results">
                         {#if launchboxTitleSuggestionsBusy}
                           <li class="admin-title-suggestion admin-title-suggestion--status">Searching LaunchBox...</li>
                         {:else}
-                          {#each launchboxTitleSuggestions as suggestion}
+                          {#each launchboxTitleSuggestions as suggestion, index}
                             <li>
                               <button
                                 type="button"
                                 class="admin-title-suggestion"
-                                on:mousedown|preventDefault={() => selectLaunchboxTitleSuggestion(suggestion)}
+                                class:active={titleSuggestionIndex === index}
+                                id={`game-title-option-${index}`}
+                                role="option"
+                                aria-selected={titleSuggestionIndex === index}
+                                on:click={() => selectLaunchboxTitleSuggestion(suggestion)}
                               >
                                 <span class="admin-title-suggestion-title">{suggestion.title}</span>
                                 {#if suggestion.platform}
@@ -8374,16 +8582,20 @@
                       </ul>
                     {/if}
                     {#if musicAlbumSuggestionsOpen && (musicAlbumSuggestions.length > 0 || musicAlbumSuggestionsBusy)}
-                      <ul class="admin-title-suggestions">
+                      <ul id="music-title-results" class="admin-title-suggestions" role="listbox" aria-label="Album title results">
                         {#if musicAlbumSuggestionsBusy}
                           <li class="admin-title-suggestion admin-title-suggestion--status">Searching Deezer...</li>
                         {:else}
-                          {#each musicAlbumSuggestions as suggestion}
+                          {#each musicAlbumSuggestions as suggestion, index}
                             <li>
                               <button
                                 type="button"
                                 class="admin-title-suggestion"
-                                on:mousedown|preventDefault={() => selectMusicAlbumSuggestion(suggestion)}
+                                class:active={titleSuggestionIndex === index}
+                                id={`music-title-option-${index}`}
+                                role="option"
+                                aria-selected={titleSuggestionIndex === index}
+                                on:click={() => selectMusicAlbumSuggestion(suggestion)}
                               >
                                 <span class="admin-title-suggestion-title">{suggestion.title}</span>
                                 {#if suggestion.artist}
@@ -8544,6 +8756,11 @@
                       <label for="admin-artist">Artist</label>
                       <input id="admin-artist" type="text" bind:value={adminForm.artist} placeholder="Artist" />
                     </div>
+                    <MusicReleasePicker
+                      title={adminForm.title} artist={adminForm.artist}
+                      searchUrl={apiPath('/api/music/releases/search')} dataUrl={apiPath('/api/music/releases/data')}
+                      headers={mediaHeaders()} apply={applyMusicReleaseData}
+                    />
                     <button
                       type="button"
                       class="launchbox-fetch-button"
@@ -8730,21 +8947,33 @@
                       placeholder="Title"
                       required
                       autocomplete="off"
+                      role="combobox"
+                      aria-autocomplete="list"
+                      aria-expanded={launchboxTitleSuggestionsOpen || musicAlbumSuggestionsOpen}
+                      aria-controls={launchboxTitleSuggestionsOpen ? 'game-title-results' : musicAlbumSuggestionsOpen ? 'music-title-results' : undefined}
+                      aria-activedescendant={titleSuggestionIndex >= 0 && (launchboxTitleSuggestionsOpen || musicAlbumSuggestionsOpen) ? `${launchboxTitleSuggestionsOpen ? 'game' : 'music'}-title-option-${titleSuggestionIndex}` : undefined}
                       on:input={handleAdminTitleInput}
+                      on:keydown={handleTitleSearchKeydown}
                       on:focus={handleAdminTitleFocus}
                       on:blur={handleAdminTitleBlur}
                     />
+                    {#if launchboxTitleSuggestionsBusy || musicAlbumSuggestionsBusy}<p role="status">Searching titles…</p>{/if}
+                    {#if titleSuggestionsError}<p role="alert">{titleSuggestionsError}</p>{/if}
                     {#if launchboxTitleSuggestionsOpen && (launchboxTitleSuggestions.length > 0 || launchboxTitleSuggestionsBusy)}
-                      <ul class="admin-title-suggestions">
+                      <ul id="game-title-results" class="admin-title-suggestions" role="listbox" aria-label="Game title results">
                         {#if launchboxTitleSuggestionsBusy}
                           <li class="admin-title-suggestion admin-title-suggestion--status">Searching LaunchBox...</li>
                         {:else}
-                          {#each launchboxTitleSuggestions as suggestion}
+                          {#each launchboxTitleSuggestions as suggestion, index}
                             <li>
                               <button
                                 type="button"
                                 class="admin-title-suggestion"
-                                on:mousedown|preventDefault={() => selectLaunchboxTitleSuggestion(suggestion)}
+                                class:active={titleSuggestionIndex === index}
+                                id={`game-title-option-${index}`}
+                                role="option"
+                                aria-selected={titleSuggestionIndex === index}
+                                on:click={() => selectLaunchboxTitleSuggestion(suggestion)}
                               >
                                 <span class="admin-title-suggestion-title">{suggestion.title}</span>
                                 {#if suggestion.platform}
@@ -8757,16 +8986,20 @@
                       </ul>
                     {/if}
                     {#if musicAlbumSuggestionsOpen && (musicAlbumSuggestions.length > 0 || musicAlbumSuggestionsBusy)}
-                      <ul class="admin-title-suggestions">
+                      <ul id="music-title-results" class="admin-title-suggestions" role="listbox" aria-label="Album title results">
                         {#if musicAlbumSuggestionsBusy}
                           <li class="admin-title-suggestion admin-title-suggestion--status">Searching Deezer...</li>
                         {:else}
-                          {#each musicAlbumSuggestions as suggestion}
+                          {#each musicAlbumSuggestions as suggestion, index}
                             <li>
                               <button
                                 type="button"
                                 class="admin-title-suggestion"
-                                on:mousedown|preventDefault={() => selectMusicAlbumSuggestion(suggestion)}
+                                class:active={titleSuggestionIndex === index}
+                                id={`music-title-option-${index}`}
+                                role="option"
+                                aria-selected={titleSuggestionIndex === index}
+                                on:click={() => selectMusicAlbumSuggestion(suggestion)}
                               >
                                 <span class="admin-title-suggestion-title">{suggestion.title}</span>
                                 {#if suggestion.artist}
@@ -8927,6 +9160,11 @@
                       <label for="admin-artist">Artist</label>
                       <input id="admin-artist" type="text" bind:value={adminForm.artist} placeholder="Artist" />
                     </div>
+                    <MusicReleasePicker
+                      title={adminForm.title} artist={adminForm.artist}
+                      searchUrl={apiPath('/api/music/releases/search')} dataUrl={apiPath('/api/music/releases/data')}
+                      headers={mediaHeaders()} apply={applyMusicReleaseData}
+                    />
                     <button
                       type="button"
                       class="launchbox-fetch-button"

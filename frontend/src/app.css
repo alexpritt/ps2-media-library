@@ -464,6 +464,27 @@ a,
   grid-template-columns: repeat(5, minmax(92px, 1fr));
   gap: 24px 28px;
   align-content: start;
+  touch-action: pan-y pinch-zoom;
+  transform: translateX(var(--page-drag, 0px));
+  transition: transform 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.library-grid.dragging {
+  user-select: none;
+  cursor: grabbing;
+  transition: none;
+}
+
+.pagination-hint {
+  position: absolute;
+  bottom: 3%;
+  left: 50%;
+  transform: translateX(-50%);
+  margin: 0;
+  color: rgba(245, 246, 251, 0.55);
+  font-size: 0.7rem;
+  text-align: center;
+  pointer-events: none;
 }
 
 .library-empty-state {
@@ -1397,8 +1418,8 @@ a,
   display: grid;
   place-items: center;
   opacity: 0;
-  transform: scale(0.01) translateZ(0);
-  animation: popIn 1s cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+  transform: scale(0.82) translateZ(0);
+  animation: popIn 560ms cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
   animation-delay: var(--delay, 0ms);
   transition: transform 360ms ease, filter 360ms ease, opacity 240ms ease;
   transform-style: preserve-3d;
@@ -2292,6 +2313,7 @@ a,
 }
 
 .library-card.cursor-following .disc-case-disc,
+.library-card:focus-visible .disc-case-disc,
 .library-card:hover .disc-case-disc {
   transform: translateY(-50%) translateX(12px);
   transition: transform 320ms ease;
@@ -2337,6 +2359,14 @@ a,
     0 0 0 1px rgba(255, 255, 255, 0.08),
     0 6px 14px rgba(0, 0, 0, 0.55);
   z-index: 1;
+  transition: transform 320ms ease, filter 320ms ease;
+}
+
+.library-grid .vinyl-sleeve,
+.library-grid .vinyl-record {
+  top: 50%;
+  bottom: auto;
+  transform: translateY(-50%);
 }
 
 /* Sheen stripe across the record */
@@ -2357,9 +2387,10 @@ a,
 
 /* Hover: slide record further out */
 .library-card.cursor-following .vinyl-record,
+.library-card:focus-visible .vinyl-record,
 .library-card:hover .vinyl-record {
-  transform: translate(5px, 5px);
-  transition: transform 280ms ease;
+  transform: translateY(-50%) translateX(12px);
+  transition: transform 320ms ease;
   filter: brightness(1.2);
 }
 
@@ -5840,10 +5871,137 @@ select option {
   border-radius: 999px;
 }
 
+.release-picker {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid rgba(150, 180, 255, 0.28);
+  border-radius: 10px;
+  background: rgba(10, 18, 38, 0.35);
+}
+
+.release-picker h3,
+.release-picker p {
+  margin: 0;
+}
+
+.release-picker label {
+  display: grid;
+  gap: 6px;
+}
+
+.release-results {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.release-results button {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  text-align: left;
+}
+
+.release-results span {
+  font-size: 0.8rem;
+  opacity: 0.7;
+}
+
+.release-covers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.release-covers img {
+  width: 100px;
+  height: 100px;
+  object-fit: contain;
+}
+
+.release-covers button.selected,
+.admin-title-suggestion.active {
+  outline: 2px solid #8fd9ff;
+  outline-offset: -2px;
+  background: rgba(65, 160, 255, 0.18);
+}
+
+.library-card:focus-visible .library-title,
+.console-card:focus-visible .console-title {
+  opacity: 1;
+}
+
+.admin-panel,
+.admin-list-pane,
+.release-results {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(150, 180, 255, 0.4) transparent;
+}
+
+.boot-skip-button {
+  margin-bottom: 8px;
+  padding: 10px 16px;
+  color: rgba(245, 246, 251, 0.85);
+  background: rgba(20, 32, 62, 0.6);
+  border: 1px solid rgba(160, 195, 255, 0.3);
+  border-radius: 4px;
+}
+
+.boot-video--unavailable {
+  opacity: 0;
+}
+
+.boot-os-backdrop {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse at 30% 70%, rgba(40, 97, 175, 0.38), transparent 55%),
+    linear-gradient(160deg, #01020a, #08182e 65%, #040712);
+}
+
+.boot-os-backdrop span {
+  position: absolute;
+  bottom: -10%;
+  left: calc(5% + var(--tower-index) * 8%);
+  width: 6%;
+  height: var(--tower-height);
+  opacity: 0.35;
+  background: linear-gradient(90deg, #08152b 10%, #587695 52%, #112343 53%);
+  transform: skewY(-10deg);
+  box-shadow: 0 0 32px rgba(84, 143, 219, 0.12);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .library-grid {
+    transform: none;
+  }
+
+  .console-card,
+  .library-card {
+    animation: none !important;
+    opacity: 1;
+    transform: none !important;
+  }
+}
+
 @keyframes popIn {
   from {
     opacity: 0;
-    transform: scale(0.01) translateZ(0);
+    transform: translateX(calc(var(--page-direction, 0) * 28px)) scale(0.82) translateZ(0);
   }
   to {
     opacity: 1;

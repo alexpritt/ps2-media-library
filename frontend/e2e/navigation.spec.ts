@@ -1,5 +1,86 @@
 import { test, expect } from '@playwright/test';
 
+for (const width of [1280, 390]) {
+  test(`library drag pagination preserves bounds, clicks and history at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    const items = Array.from({ length: 16 }, (_, index) => ({
+      id: 10000 + index, title: `Gesture Game ${String(index).padStart(2, '0')}`,
+      category: 'Games', platform: 'PlayStation 2', genre: 'Action',
+    }));
+    await page.route('**/api/media**', route => route.fulfill({ json: items }));
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Games', exact: true }).click();
+    await page.getByRole('button', { name: 'Select PlayStation 2' }).click();
+    const grid = page.locator('.library-grid');
+    const drag = async (direction: number) => {
+      const box = await grid.locator('.library-card').nth(3).boundingBox();
+      expect(box).not.toBeNull();
+      if (!box) throw new Error('Card is not visible');
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + direction * (width > 420 ? 180 : 100), y, { steps: 8 });
+      await page.mouse.up();
+    };
+    await expect(grid.locator('.library-card').first()).toBeVisible();
+    await drag(1);
+    await expect.poll(() => page.evaluate(() => history.state.page)).toBe(0);
+    await expect(page.locator('.details-screen')).toHaveCount(0);
+    await drag(-1);
+    await expect.poll(() => page.evaluate(() => history.state.page)).toBe(1);
+    await expect(page.locator('.details-screen')).toHaveCount(0);
+    await grid.dispatchEvent('pointerdown', { isPrimary: true, button: 0, pointerId: 7, pointerType: 'touch', clientX: 100, clientY: 100 });
+    await grid.dispatchEvent('pointermove', { pointerId: 7, pointerType: 'touch', clientX: 105, clientY: 180 });
+    await grid.dispatchEvent('pointerup', { pointerId: 7, pointerType: 'touch', clientX: 105, clientY: 180 });
+    await expect.poll(() => page.evaluate(() => history.state.page)).toBe(1);
+    await page.getByRole('button', { name: 'Previous page' }).click();
+    await expect.poll(() => page.evaluate(() => history.state.page)).toBe(0);
+    await page.goBack();
+    await expect.poll(() => page.evaluate(() => history.state.page)).toBe(1);
+    await expect(grid.locator('.library-card').first()).toBeVisible();
+    await grid.locator('.library-card').first().click();
+    await expect(page.locator('.details-screen')).toBeVisible();
+  });
+}
+
+test('unsupported boot video falls back to usable library choices', async ({ page }) => {
+  await page.route('**/ps2-intro*', route => route.abort());
+  await page.goto('/');
+  await page.locator('.boot-video').dispatchEvent('error', { bubbles: false });
+  await expect(page.getByRole('button', { name: 'Games', exact: true })).toBeVisible();
+  await expect(page.locator('.boot-os-backdrop')).toBeVisible();
+  await page.getByRole('button', { name: 'Music', exact: true }).click();
+  await expect(page.locator('.library-screen')).toBeVisible();
+});
+
+test('reduced motion skips video and vinyl pops horizontally on keyboard focus', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.route('**/api/media**', route => route.fulfill({ json: [
+    { id: 10000, title: 'Focused Vinyl', category: 'Music', genre: 'Rock', artist: 'Test Artist' },
+  ] }));
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: 'Music', exact: true })).toBeVisible();
+  await expect(page.locator('.boot-video')).toHaveJSProperty('paused', true);
+  await page.getByRole('button', { name: 'Music', exact: true }).click();
+  const card = page.getByRole('button', { name: 'Open Focused Vinyl' });
+  await expect(card).toBeVisible();
+  const record = card.locator('.vinyl-record');
+  await expect(card).toHaveCSS('transform', 'none');
+  await page.mouse.move(0, 0);
+  const before = await record.boundingBox();
+  await page.keyboard.press('Tab');
+  await card.focus();
+  await expect.poll(async () => {
+    const after = await record.boundingBox();
+    return after && before ? Math.round(after.x - before.x) : null;
+  }).toBe(12);
+  const after = await record.boundingBox();
+  expect(after?.y).toBe(before?.y);
+  await expect(card).toHaveCSS('animation-delay', '0s');
+});
+
 /**
  * Covers the core navigation journey: boot intro skip -> console select ->
  * library grid with working search. This is the minimal smoke path every
