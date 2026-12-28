@@ -129,6 +129,74 @@ test('an empty music library has an explanatory state', async ({ page }) => {
   await expect(page.getByText('No albums in your library yet.')).toBeVisible();
 });
 
+for (const { width, height, category } of [
+  { width: 390, height: 844, category: 'Games' },
+  { width: 390, height: 600, category: 'Music' },
+  { width: 320, height: 568, category: 'Games' },
+  { width: 768, height: 800, category: 'Games' },
+] as const) {
+  test(`${category} controls and content have separate space at ${width}x${height}`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.route('**/api/media**', route => route.fulfill({ json: Array.from({ length: 20 }, (_, index) => ({
+      id: 70000 + index, title: `Layout item ${index}`, category,
+      platform: 'PlayStation 2', artist: 'Sample Artist',
+    })) }));
+    await page.goto('/');
+    await page.getByRole('button', { name: category, exact: true }).click();
+
+    if (category === 'Games') {
+      const consoleHud = await page.locator('.console-hud').boundingBox();
+      const consoleGrid = await page.locator('.console-grid').boundingBox();
+      expect(consoleHud).not.toBeNull();
+      expect(consoleGrid).not.toBeNull();
+      expect(consoleGrid!.y).toBeGreaterThanOrEqual(consoleHud!.y + consoleHud!.height);
+      await page.getByRole('button', { name: 'Select PlayStation 2' }).click();
+      const players = page.getByRole('button', { name: 'Filter by player count' });
+      await page.getByRole('button', { name: 'Show Game Wish List' }).focus();
+      await page.keyboard.press('Tab');
+      await expect(players).toBeFocused();
+      await expect(players).toHaveCSS('outline-style', 'solid');
+    }
+
+    const searchToggle = page.getByRole('button', { name: 'Toggle search' });
+    if (width <= 640) {
+      await expect(searchToggle).toHaveCSS('min-height', '52px');
+      expect(await searchToggle.evaluate(element => getComputedStyle(element, '::after').opacity)).toBe('1');
+      const total = page.locator('.library-toolbar .collection-total-icon');
+      const totalLabel = await total.getAttribute('aria-label');
+      expect(await total.getAttribute('data-hover-label')).toBe(totalLabel);
+      expect([`"${totalLabel}"`, 'attr(data-hover-label)'])
+        .toContain(await total.evaluate(element => getComputedStyle(element, '::after').content));
+    }
+    await searchToggle.click();
+    const search = page.getByRole('searchbox', { name: 'Search library' });
+    await expect(search).toBeInViewport({ ratio: 1 });
+    await expect.poll(async () => {
+      const currentGrid = await page.locator('.library-grid').boundingBox();
+      const currentSearch = await search.boundingBox();
+      return currentGrid && currentSearch ? currentGrid.y - (currentSearch.y + currentSearch.height) : -1;
+    }).toBeGreaterThanOrEqual(0);
+    const hud = await page.locator('.library-hud').boundingBox();
+    const grid = await page.locator('.library-grid').boundingBox();
+    const searchBox = await search.boundingBox();
+    expect(hud).not.toBeNull();
+    expect(grid).not.toBeNull();
+    expect(searchBox).not.toBeNull();
+    expect(grid!.y).toBeGreaterThanOrEqual(hud!.y + hud!.height);
+    if (width <= 640) {
+      expect(searchBox!.y + searchBox!.height).toBeLessThanOrEqual(grid!.y);
+    }
+    await search.fill('Layout item');
+    await expect(page.getByRole('button', { name: 'Open Layout item 0' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Next page' })).toBeInViewport({ ratio: 1 });
+    await page.getByRole('button', { name: 'Open Layout item 0' }).click();
+    await expect(page.locator('.details-screen')).toBeVisible();
+    await page.locator('.details-screen').getByRole('button', { name: 'Close details' }).click();
+    await expect(page.locator('.details-screen')).toHaveCount(0);
+  });
+}
+
 test('a stale library failure does not replace the wish list', async ({ page }) => {
   let releaseRequest = () => {};
   const requestGate = new Promise<void>(resolve => { releaseRequest = resolve; });

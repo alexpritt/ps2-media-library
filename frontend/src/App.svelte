@@ -7475,7 +7475,7 @@
             </button>
           </div>
 
-          <div class="library-toolbar" class:library-toolbar--music={category === 'Music'} transition:fade={{ duration: reducedMotion ? 0 : 320, easing: cubicOut }}>
+          <div class="library-toolbar" class:library-toolbar--music={category === 'Music'} class:library-toolbar--search-open={librarySearchOpen} transition:fade={{ duration: reducedMotion ? 0 : 320, easing: cubicOut }}>
             <button
               type="button"
               class="wishlist-toggle wishlist-toggle--library wishlist-toggle--library-toolbar filter-icon-label-host"
