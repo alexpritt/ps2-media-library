@@ -2,4 +2,15 @@ fly.toml
 .git/
 __pycache__/
 .envrc
+.env
+.env.*
+**/.env
+**/.env.*
 .venv/
+.pytest_cache/
+*.db*
+**/*.db*
+*.sqlite*
+**/*.sqlite*
+*.bak
+**/*.bak

@@ -112,6 +112,7 @@ Set `VITE_BOOT_MOBILE_SRC` to a smaller MP4 (for example `https://media.theaveno
 - Frontend: deploy `frontend/` to Cloudflare Pages
 - Backend: deploy `backend/` to Fly.io with `backend/fly.toml`
 - Persistent DB on Fly: mount volume and set `DATABASE_PATH=/data/media.db`
+- Keep local databases and environment files out of the backend Docker build context; the backend `.dockerignore` excludes them.
 
 ## Backups
 
