@@ -8,6 +8,15 @@ async function skipBootToConsole(page: import('@playwright/test').Page) {
 }
 
 test.describe('admin auth', () => {
+  test('reduced motion presents the admin header without a reveal animation', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await skipBootToConsole(page);
+    await page.locator('.admin-launch').click();
+    const header = page.locator('.admin-panel > .admin-header');
+    await expect(header).toBeVisible();
+    await expect(header).toHaveCSS('animation-name', 'none');
+  });
+
   test('rejects an invalid password', async ({ page }) => {
     await skipBootToConsole(page);
 

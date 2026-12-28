@@ -1,5 +1,48 @@
 import { test, expect } from '@playwright/test';
 
+test('rapid boot selections only navigate to the first choice', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.goto('/');
+  await page.locator('.boot-screen').press('Space');
+  await expect(page.getByRole('button', { name: 'Games', exact: true })).toBeVisible();
+  await page.evaluate(() => {
+    const buttons = document.querySelectorAll<HTMLButtonElement>('.boot-option');
+    buttons[0].click();
+    buttons[1].click();
+  });
+  await expect(page.locator('.console-screen')).toBeVisible();
+  await expect(page.locator('.ps2-screen.transitioning')).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => history.state.category)).toBe('Games');
+  await expect(page.locator('.library-screen')).toHaveCount(0);
+});
+
+test('browser back cancels an in-flight screen transition', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.goto('/');
+  await page.locator('.boot-screen').press('Space');
+  await page.getByRole('button', { name: 'Games', exact: true }).click();
+  await expect(page.locator('.console-screen')).toBeVisible();
+  await expect(page.locator('.ps2-screen.transitioning')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Select PlayStation 2' }).click();
+  await page.goBack();
+  await expect(page.locator('.boot-screen')).toBeVisible();
+  await page.waitForTimeout(900);
+  await expect.poll(() => page.evaluate(() => history.state.stage)).toBe('boot');
+  await expect(page.locator('.library-screen')).toHaveCount(0);
+});
+
+test('the incoming screen accepts a selection while its transition finishes', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.goto('/');
+  await page.locator('.boot-screen').press('Space');
+  await page.getByRole('button', { name: 'Games', exact: true }).click();
+  await expect(page.locator('.console-screen')).toBeVisible();
+  await expect(page.locator('.ps2-screen.transitioning')).toHaveCount(1);
+  await page.getByRole('button', { name: 'Select PlayStation 2' }).evaluate((button: HTMLButtonElement) => button.click());
+  await expect(page.locator('.library-screen')).toBeVisible();
+  await expect.poll(() => page.evaluate(() => history.state.console)).toBe('PlayStation 2');
+});
+
 for (const width of [1280, 390]) {
   test(`library drag pagination preserves bounds, clicks and history at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });

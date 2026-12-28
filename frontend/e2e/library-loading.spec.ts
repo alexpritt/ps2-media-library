@@ -105,6 +105,10 @@ for (const { category, width } of [
     await expect(card.locator('.library-title')).toHaveCSS('opacity', '1');
     const searchToggle = page.getByRole('button', { name: 'Toggle search' });
     await expect(searchToggle).toHaveAttribute('aria-expanded', 'false');
+    if (width > 640) {
+      await searchToggle.hover();
+      await expect(page.locator('.library-search-shell')).toHaveCSS('width', '42px');
+    }
     await searchToggle.click();
     await expect(searchToggle).toHaveAttribute('aria-expanded', 'true');
     const search = page.getByRole('searchbox', { name: 'Search library' });

@@ -19,6 +19,7 @@ Small freeware-style app for managing a physical game and music collection.
 
 Unfinished follow-up work is tracked in [TODO.md](TODO.md).
 
+- Screen changes, filters, and management dialogs share a softer PS2-inspired motion treatment. Reduced-motion preferences suppress decorative motion, and browser navigation cancels an in-flight screen change.
 - Console and media titles stay visible without hover, and library searches offer a clear-filters action when nothing matches. Empty music and console views now explain their state.
 - Game and album title suggestions support keyboard and touch selection, report provider failures, and discard results from outdated queries. Bracketed game-copy labels and manually entered album editions are preserved.
 - Both owned and wish-list album editors include **Find your vinyl pressing**. Search releases, inspect the date/country/edition, verify the source, and explicitly apply that release's artwork and track listing to the draft before saving. Discogs release notes are included when available and remain labeled with their source. Existing personal notes are retained; the release URL is recorded in Overview. Before applying a different pressing, remove the old Release link and review its accompanying details. Missing pressing artwork never silently falls back to another edition; if Cover Art Archive is unavailable, the release details remain available with a warning.

@@ -357,6 +357,8 @@
   let transitionOverlay = false;
   let transitionOpacity = 0;
   let isTransitioning = false;
+  let transitionSourceStage: Stage | null = null;
+  let navigationTransitionId = 0;
   let transitionToBlack = false;
   let bootAudioFadeInMs = 0;
   let launchConsoleName: string | null = null;
@@ -2458,6 +2460,10 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  function navigationBlocked() {
+    return isTransitioning && stage === transitionSourceStage;
+  }
+
   function popupOverlayTransition(_node: Element): TransitionConfig {
     return {
       duration: reducedMotion ? 0 : 190,
@@ -2475,6 +2481,22 @@
         const y = (1 - t) * 10;
         return `opacity: ${t}; transform: translateY(${y}px) scale(${scale});`;
       },
+    };
+  }
+
+  function stageTransition(_node: Element): TransitionConfig {
+    return {
+      duration: reducedMotion ? 0 : 280,
+      easing: cubicOut,
+      css: (t) => `opacity: ${t}; transform: translateY(${(1 - t) * 8}px);`,
+    };
+  }
+
+  function menuTransition(_node: Element): TransitionConfig {
+    return {
+      duration: reducedMotion ? 0 : 180,
+      easing: cubicOut,
+      css: (t) => `opacity: ${t}; transform: translateY(${(1 - t) * -6}px);`,
     };
   }
 
@@ -5188,9 +5210,11 @@
   }
 
   async function returnToBootSmooth() {
-    if (isTransitioning) return;
+    if (navigationBlocked()) return;
 
+    const transitionId = ++navigationTransitionId;
     isTransitioning = true;
+    transitionSourceStage = stage;
     transitionToBlack = true;
     transitionOverlay = true;
     transitionOpacity = 0;
@@ -5198,7 +5222,8 @@
     await tick();
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     transitionOpacity = 1;
-    await sleep(reducedMotion ? 0 : 1000);
+    await sleep(reducedMotion ? 0 : ZOOM_TRANSITION_MS);
+    if (transitionId !== navigationTransitionId) return;
 
     stage = 'boot';
     category = null;
@@ -5219,19 +5244,24 @@
     history.pushState(newState, '');
 
     await tick();
+    if (transitionId !== navigationTransitionId) return;
     transitionOverlay = false;
     transitionOpacity = 0;
     transitionToBlack = false;
     isTransitioning = false;
+    transitionSourceStage = null;
 
     void queueBootStart();
   }
 
   async function transitionTo(next: HistoryState, options: { fadeMs?: number; audioFadeMs?: number; zoomConsole?: string | null; zoomItemId?: number | null; replace?: boolean } = {}) {
+    if (navigationBlocked()) return;
+    const transitionId = ++navigationTransitionId;
     const fadeMs = options.fadeMs ?? ZOOM_TRANSITION_MS;
     const half = reducedMotion ? 0 : Math.max(120, Math.floor(fadeMs / 2));
 
     isTransitioning = true;
+    transitionSourceStage = stage;
     transitionOverlay = true;
     transitionOpacity = 1;
     launchConsoleName = options.zoomConsole ?? null;
@@ -5243,6 +5273,7 @@
 
     await tick();
     await sleep(half);
+    if (transitionId !== navigationTransitionId) return;
 
     if (options.replace) {
       history.replaceState(next, '');
@@ -5265,12 +5296,15 @@
 
     await tick();
     await sleep(half);
+    if (transitionId !== navigationTransitionId) return;
 
     transitionOpacity = 0;
     await sleep(reducedMotion ? 0 : 120);
+    if (transitionId !== navigationTransitionId) return;
 
     transitionOverlay = false;
     isTransitioning = false;
+    transitionSourceStage = null;
     launchConsoleName = null;
     launchItemId = null;
   }
@@ -5571,6 +5605,7 @@
   }
 
   async function handleBootPick(categoryName: Category) {
+    if (stage !== 'boot' || navigationBlocked()) return;
     bootHover = categoryName;
     libraryView = 'owned';
     selectedWishlistConsole = null;
@@ -5589,6 +5624,7 @@
   }
 
   function onConsoleSelect(consoleName: string) {
+    if (stage !== 'console' || navigationBlocked()) return;
     hoveredConsole = consoleName;
     consoleHeaderIdleVisible = false;
     consoleHeaderHoverVisible = true;
@@ -5611,6 +5647,7 @@
   }
 
   function openItem(item: MediaItem) {
+    if (stage !== 'library' || navigationBlocked()) return;
     detailsManualRotateY = 0;
     detailsSpinPaused = false;
     detailsDragActive = false;
@@ -5625,6 +5662,7 @@
   }
 
   function closeDetails() {
+    if (navigationBlocked()) return;
     closeConfirm();
     selectedWishlistItem = null;
     detailPriceExpanded = false;
@@ -5641,6 +5679,7 @@
   }
 
   function backAction() {
+    if (navigationBlocked()) return;
     if (selectedWishlistConsole) {
       closeWishlistConsoleDetails();
       return;
@@ -6579,7 +6618,7 @@
 
   function handleGlobalEscapeKeydown(event: KeyboardEvent) {
     if (event.key !== 'Escape') return;
-    if (isTransitioning) return;
+    if (navigationBlocked()) return;
 
     if (fetchToolsOpen) {
       event.preventDefault();
@@ -6668,6 +6707,7 @@
     void loadGameWishlistFromServer().then(() => syncGameWishlistToServer());
 
     return () => {
+      navigationTransitionId += 1;
       motionQuery.removeEventListener('change', updateMotion);
       window.removeEventListener('popstate', handlePopState);
       window.removeEventListener('keydown', handleGlobalBootKeydown);
@@ -6696,6 +6736,7 @@
     const state = event.state as HistoryState | null;
     if (!state) return;
 
+    navigationTransitionId += 1;
     const previousStage = stage;
     const sameLibrary = stage === 'library' && state.stage === 'library'
       && category === state.category && selectedConsole === state.console;
@@ -6711,6 +6752,7 @@
     transitionOverlay = false;
     transitionOpacity = 0;
     isTransitioning = false;
+    transitionSourceStage = null;
     transitionToBlack = false;
     launchConsoleName = null;
     launchItemId = null;
@@ -7197,11 +7239,11 @@
     {/if}
 
     {#if bootSoundIndicatorVisible}
-      <div class="boot-sound-indicator" transition:fade={{ duration: 260 }}>{bootSoundIndicator}</div>
+      <div class="boot-sound-indicator" transition:fade={{ duration: reducedMotion ? 0 : 260 }}>{bootSoundIndicator}</div>
     {/if}
 
     {#if !bootTextVisible}
-      <div class="boot-skip-hint" transition:fade={{ duration: 600 }}>
+      <div class="boot-skip-hint" transition:fade={{ duration: reducedMotion ? 0 : 600 }}>
         <button type="button" class="boot-skip-button" on:click|stopPropagation={skipBootIntro}>Skip intro</button>
         <div>{bootSkipHintText}</div>
         <div class="boot-mute-hint">{bootMuteHintText}</div>
@@ -7209,10 +7251,10 @@
     {/if}
 
     {#if bootTextVisible}
-      <div class="boot-brand" transition:fade={{ duration: 500 }}>
+      <div class="boot-brand" transition:fade={{ duration: reducedMotion ? 0 : 500 }}>
         <img src={SITE_LOGO_SRC} alt="The Avenoir Collection" class="site-brand-logo site-brand-logo--boot" draggable="false" />
       </div>
-      <div class="boot-options" transition:fade={{ duration: 500 }}>
+      <div class="boot-options" transition:fade={{ duration: reducedMotion ? 0 : 500 }}>
         <button type="button" class="boot-option" on:mouseenter={() => (bootHover = 'Games')} on:click={() => handleBootPick('Games')}>
           <span class="boot-option-main">Games</span>
         </button>
@@ -7243,7 +7285,7 @@
     {/if}
 
     {#if stage === 'console'}
-      <section class="console-screen" transition:fade={{ duration: reducedMotion ? 0 : 280, easing: cubicOut }}>
+      <section class="console-screen" transition:stageTransition>
         <div class="console-hud" class:hovering-console-header={hoveredConsole !== null}>
           <div class="library-hud-left console-header-shell">
             <img src={SITE_LOGO_SRC} alt="The Avenoir Collection" class="site-brand-logo site-brand-logo--header" draggable="false" />
@@ -7254,7 +7296,7 @@
               class:is-active={libraryView === 'wishlist'}
               on:click={toggleWishlistView}
               aria-label={wishlistIconLabel(stage, libraryView, category)}
-              transition:fade={{ duration: 320, easing: cubicOut }}
+              transition:fade={{ duration: reducedMotion ? 0 : 320, easing: cubicOut }}
             >
               <span class="wishlist-toggle-toprow">
                 <span class="wishlist-toggle-icon wishlist-toggle-icon--header" aria-hidden="true">
@@ -7268,7 +7310,7 @@
               </span>
             </button>
           </div>
-          <div class="console-toolbar" transition:fade={{ duration: 320, easing: cubicOut }}>
+          <div class="console-toolbar" transition:fade={{ duration: reducedMotion ? 0 : 320, easing: cubicOut }}>
             <button
               type="button"
               class="wishlist-toggle wishlist-toggle--library wishlist-toggle--library-toolbar filter-icon-label-host"
@@ -7276,7 +7318,7 @@
               class:is-active={libraryView === 'wishlist'}
               on:click={toggleWishlistView}
               aria-label={wishlistIconLabel(stage, libraryView, category)}
-              transition:fade={{ duration: 320, easing: cubicOut }}
+              transition:fade={{ duration: reducedMotion ? 0 : 320, easing: cubicOut }}
             >
               <span class="wishlist-toggle-toprow">
                 <span class="wishlist-toggle-icon" aria-hidden="true">
@@ -7313,7 +7355,7 @@
               class:is-active={darkModeEnabled}
               on:click={toggleDarkMode}
               aria-label={darkModeToggleLabel()}
-              transition:fade={{ duration: 320, easing: cubicOut }}
+              transition:fade={{ duration: reducedMotion ? 0 : 320, easing: cubicOut }}
             >
               <span class="dark-mode-toggle-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -7407,7 +7449,7 @@
     {/if}
 
     {#if stage === 'library' || stage === 'details'}
-      <section class="library-screen" transition:fade={{ duration: reducedMotion ? 0 : 280, easing: cubicOut }}>
+      <section class="library-screen" transition:stageTransition>
         <div class="library-hud">
           <div class="library-hud-left">
             <img src={SITE_LOGO_SRC} alt="The Avenoir Collection" class="site-brand-logo site-brand-logo--header" draggable="false" />
@@ -7418,7 +7460,7 @@
               class:is-active={libraryView === 'wishlist'}
               on:click={toggleWishlistView}
               aria-label={wishlistIconLabel(stage, libraryView, category)}
-              transition:fade={{ duration: 320, easing: cubicOut }}
+              transition:fade={{ duration: reducedMotion ? 0 : 320, easing: cubicOut }}
             >
               <span class="wishlist-toggle-toprow">
                 <span class="wishlist-toggle-icon wishlist-toggle-icon--header" aria-hidden="true">
@@ -7433,7 +7475,7 @@
             </button>
           </div>
 
-          <div class="library-toolbar" class:library-toolbar--music={category === 'Music'} transition:fade={{ duration: 320, easing: cubicOut }}>
+          <div class="library-toolbar" class:library-toolbar--music={category === 'Music'} transition:fade={{ duration: reducedMotion ? 0 : 320, easing: cubicOut }}>
             <button
               type="button"
               class="wishlist-toggle wishlist-toggle--library wishlist-toggle--library-toolbar filter-icon-label-host"
@@ -7441,7 +7483,7 @@
               class:is-active={libraryView === 'wishlist'}
               on:click={toggleWishlistView}
               aria-label={wishlistIconLabel(stage, libraryView, category)}
-              transition:fade={{ duration: 320, easing: cubicOut }}
+              transition:fade={{ duration: reducedMotion ? 0 : 320, easing: cubicOut }}
             >
               <span class="wishlist-toggle-toprow">
                 <span class="wishlist-toggle-icon" aria-hidden="true">
@@ -7477,7 +7519,7 @@
                 </button>
                 {#if playersDropdownOpen}
                   <button class="players-dropdown-backdrop" type="button" tabindex="-1" on:click={() => (playersDropdownOpen = false)} aria-label="Close player filter"></button>
-                  <div class="players-dropdown" role="menu">
+                  <div class="players-dropdown" role="menu" transition:menuTransition>
                     <button
                       type="button"
                       class:selected={libraryPlayersFilter === null}
@@ -7518,7 +7560,7 @@
               </button>
               {#if starDropdownOpen}
                 <button class="players-dropdown-backdrop" type="button" tabindex="-1" on:click={() => (starDropdownOpen = false)} aria-label="Close star filter"></button>
-                <div class="players-dropdown star-dropdown" role="menu">
+                <div class="players-dropdown star-dropdown" role="menu" transition:menuTransition>
                   <button
                     type="button"
                     class:selected={libraryStarFilter === null}
@@ -8078,7 +8120,7 @@
                   class="details-save-rating"
                   on:click={saveDetailRatingChanges}
                   disabled={detailRatingSaving || (detailIsWishlist && adminBusy)}
-                  transition:fade={{ duration: 240 }}
+                  transition:fade={{ duration: reducedMotion ? 0 : 240 }}
                 >{detailRatingSaving ? 'Saving...' : 'Save Changes'}</button>
               {/if}
               {#if isAdmin}
@@ -8247,7 +8289,7 @@
     {/if}
 
     {#if stage !== 'details'}
-      <button type="button" class="back-button" on:click={backAction} transition:fade={{ duration: 240, easing: cubicOut }}>Back</button>
+      <button type="button" class="back-button" on:click={backAction} transition:fade={{ duration: reducedMotion ? 0 : 240, easing: cubicOut }}>Back</button>
     {/if}
 
     <button type="button" class="admin-launch" on:click={toggleAdminPanel}>{adminOpen ? 'Close' : 'Admin'}</button>
@@ -8263,12 +8305,12 @@
       <div class="admin-toolbar">
         {#if stage === 'console'}
           {#if libraryView === 'wishlist'}
-            <button type="button" on:click={startAddItem} transition:fade={{ duration: 320, easing: cubicOut }}>Add Console to Wish List</button>
+            <button type="button" on:click={startAddItem} transition:fade={{ duration: reducedMotion ? 0 : 320, easing: cubicOut }}>Add Console to Wish List</button>
           {/if}
-          <button type="button" on:click={() => openAdminMode('systems')} transition:fade={{ duration: 320, easing: cubicOut }}>Manage Systems</button>
+          <button type="button" on:click={() => openAdminMode('systems')} transition:fade={{ duration: reducedMotion ? 0 : 320, easing: cubicOut }}>Manage Systems</button>
         {/if}
         {#if stage === 'library'}
-          <button type="button" on:click={startAddItem} transition:fade={{ duration: 320, easing: cubicOut }}>
+          <button type="button" on:click={startAddItem} transition:fade={{ duration: reducedMotion ? 0 : 320, easing: cubicOut }}>
             Add {category === 'Music' ? 'Album' : 'Game'}{libraryView === 'wishlist' ? ' to Wish List' : ''}
           </button>
         {/if}
@@ -8983,9 +9025,9 @@
 {/if}
 
 {#if fetchToolsOpen}
-  <div class="fetch-tools-overlay" role="dialog" aria-modal="true" aria-label="Fetch tools" tabindex="-1" use:modalFocus>
+  <div class="fetch-tools-overlay" role="dialog" aria-modal="true" aria-label="Fetch tools" tabindex="-1" use:modalFocus transition:popupOverlayTransition>
     <button type="button" class="fetch-tools-backdrop" tabindex="-1" aria-hidden="true" aria-label="Close fetch tools" on:click={closeFetchToolsPopup}></button>
-    <div class="fetch-tools-panel">
+    <div class="fetch-tools-panel" transition:popupPanelTransition>
       <div class="admin-header">
         <h2>Fetch Tools</h2>
         {#if fetchToolsBusy}
