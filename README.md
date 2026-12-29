@@ -146,6 +146,7 @@ Add `--upgrade` when deliberately updating all resolved versions. Review and tes
 - To create a token, sign in to Discogs and open [Developer Settings](https://www.discogs.com/settings/developers), then generate a personal access token. Set it as the backend-only `DISCOGS_USER_TOKEN` secret (for Fly.io, use the app's Secrets settings; for local development, provide it only to the backend process). Do not use a `VITE_` variable, paste it into chat, or commit it.
 - MusicBrainz and Cover Art Archive require no token, but remain subject to provider availability and rate limits. They describe a specific release, not guaranteed coverage of every limited pressing. Deezer supplies digital-release metadata and track listings, not physical-edition descriptions or verified limited-vinyl covers.
 - `PRICE_MIN_REQUEST_INTERVAL` controls provider spacing (default 3 seconds; never below 1 second). Cache/throttle state is per backend process; keep one worker or coordinate externally before scaling workers.
+- Automatic price refreshes attempt at most `PRICE_REFRESH_BATCH_SIZE` eligible items per cycle (default 5), rotating through the collection across cycles. Provider refusals pause that provider for five minutes without blocking the other provider; queued enrichment jobs remain queued and retry after the cooldown. The rotation and cooldown are in memory and reset on process restart.
 
 If `VITE_BOOT_INTRO_SRC` is not set, the frontend falls back to the hosted R2 intro at `https://media.theavenoircollection.com/ps2-intro.mov`.
 

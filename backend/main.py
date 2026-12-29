@@ -119,6 +119,9 @@ _pricing_request_lock = threading.Lock()
 _pricing_get_lock = threading.Lock()
 _pricing_response_cache: OrderedDict = OrderedDict()
 _pricing_blocked_until: Dict[str, float] = {}
+_pricing_blocked_lock = threading.Lock()
+_pricing_refresh_lock = threading.Lock()
+_pricing_refresh_cursor: Optional[int] = None
 _pricing_scheduler_started = False
 logger = logging.getLogger("ps2-media-library")
 
@@ -2256,6 +2259,16 @@ def pricing_headers(extra: Optional[dict] = None, url: str = "") -> dict:
     return headers
 
 
+class PricingProviderUnavailable(HTTPException):
+    pass
+
+
+def pricing_provider_blocked(category: str) -> bool:
+    host = {"Games": "www.pricecharting.com", "Music": "api.discogs.com"}.get(category)
+    with _pricing_blocked_lock:
+        return bool(host and time.monotonic() < _pricing_blocked_until.get(host, 0))
+
+
 def pricing_get(url: str, params: Optional[dict] = None, timeout: int = 25) -> requests.Response:
     host = urlparse(url).hostname or ""
     key = (url, tuple(sorted((params or {}).items())))
@@ -2267,13 +2280,16 @@ def pricing_get(url: str, params: Optional[dict] = None, timeout: int = 25) -> r
             return cached[1]
         if host == "api.discogs.com" and not DISCOGS_USER_TOKEN:
             raise HTTPException(status_code=503, detail="Discogs requires a personal access token. Configure DISCOGS_USER_TOKEN on the backend; do not enter it into item forms.")
-        if now < _pricing_blocked_until.get(host, 0):
-            raise HTTPException(status_code=503, detail=f"{host} is temporarily unavailable or rate-limited. Wait five minutes before retrying.")
+        with _pricing_blocked_lock:
+            blocked = now < _pricing_blocked_until.get(host, 0)
+        if blocked:
+            raise PricingProviderUnavailable(status_code=503, detail=f"{host} is temporarily unavailable or rate-limited. Wait five minutes before retrying.")
         pricing_throttle()
         with requests.get(url, params=params, headers=pricing_headers(url=url), timeout=timeout, stream=True) as response:
             if response.status_code in {401, 403, 429, 503}:
-                _pricing_blocked_until[host] = time.monotonic() + 300
-                raise HTTPException(status_code=503, detail=f"{host} refused the request ({response.status_code}). No challenge bypass or automatic retry was attempted.")
+                with _pricing_blocked_lock:
+                    _pricing_blocked_until[host] = time.monotonic() + 300
+                raise PricingProviderUnavailable(status_code=503, detail=f"{host} refused the request ({response.status_code}). No challenge bypass or automatic retry was attempted.")
             response.raise_for_status()
             content = io.BytesIO()
             for chunk in response.iter_content(chunk_size=65536):
@@ -3904,16 +3920,23 @@ def ensure_console_test_games() -> None:
 
 
 def refresh_due_price_data(limit: int = PRICE_REFRESH_BATCH_SIZE, force: bool = False) -> int:
+    global _pricing_refresh_cursor
     updated_count = 0
-    with Session(engine) as session:
+    attempted_count = 0
+    with _pricing_refresh_lock, Session(engine) as session:
         items = session.exec(
             select(MediaItem)
             .where((MediaItem.category == "Games") | (MediaItem.category == "Music"))
-            .order_by(MediaItem.price_last_fetched_at)
+            .order_by(MediaItem.id)
         ).all()
 
+        for index, item in enumerate(items):
+            if item.id == _pricing_refresh_cursor:
+                items = items[index + 1:] + items[:index + 1]
+                break
+
         for item in items:
-            if updated_count >= limit:
+            if attempted_count >= limit:
                 break
             if item.category == "Games" and not (item.platform or "").strip():
                 continue
@@ -3922,7 +3945,11 @@ def refresh_due_price_data(limit: int = PRICE_REFRESH_BATCH_SIZE, force: bool = 
 
             if not force and not is_price_refresh_due(item.price_last_fetched_at):
                 continue
+            if pricing_provider_blocked(item.category):
+                continue
 
+            _pricing_refresh_cursor = item.id
+            attempted_count += 1
             try:
                 if fetch_and_store_price_data_for_item(item, force=True):
                     session.add(item)
@@ -3956,11 +3983,22 @@ def start_pricing_refresh_scheduler() -> None:
 def process_next_price_job() -> bool:
     with Session(engine) as session:
         session.exec(text("BEGIN IMMEDIATE"))
-        job = session.exec(select(PriceJob).where(PriceJob.status == "queued").order_by(PriceJob.item_id)).first()
+        jobs = session.exec(
+            select(PriceJob, MediaItem)
+            .outerjoin(MediaItem, MediaItem.id == PriceJob.item_id)
+            .where(PriceJob.status == "queued")
+            .order_by(PriceJob.item_id)
+        ).all()
+        job = None
+        item = None
+        for queued_job, queued_item in jobs:
+            if queued_item is None or not pricing_provider_blocked(queued_item.category):
+                job = queued_job
+                item = queued_item
+                break
         if not job:
             session.commit()
             return False
-        item = session.get(MediaItem, job.item_id)
         if item is None:
             session.delete(job)
             session.commit()
@@ -3974,10 +4012,15 @@ def process_next_price_job() -> bool:
     candidate = MediaItem(**snapshot)
     message = None
     failure_reason = None
+    deferred = False
     try:
         if not fetch_and_store_price_data_for_item(candidate, force=True):
             message = "No price was available from the provider."
             failure_reason = "no_price"
+    except PricingProviderUnavailable as exc:
+        logger.warning("Price enrichment deferred for item %s: %s", snapshot["id"], exc.detail)
+        message = "The price provider is temporarily unavailable; the job will retry after its cooldown."
+        deferred = True
     except Exception:
         logger.exception("Price enrichment failed for item %s", snapshot["id"])
         message = "The price provider failed. Retry when it is available."
@@ -4001,6 +4044,10 @@ def process_next_price_job() -> bool:
             job.message = "The item changed before the price lookup completed."
             session.add(job)
             event = {"event": "price_job.superseded", "item_id": snapshot["id"]}
+        elif deferred:
+            job.status = "queued"
+            job.message = message
+            session.add(job)
         elif message:
             job.status = "failed"
             job.message = message

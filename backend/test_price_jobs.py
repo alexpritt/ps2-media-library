@@ -8,6 +8,115 @@ from sqlmodel import Session, create_engine
 import main
 
 
+def test_scheduled_refresh_limits_attempts_and_rotates_past_failures(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'refresh.db'}")
+    main.SQLModel.metadata.create_all(engine)
+    try:
+        with Session(engine) as session:
+            session.add_all([
+                main.MediaItem(title=f"Game {i}", category="Games", platform="PS2", genre="")
+                for i in range(4)
+            ])
+            session.commit()
+        attempted = []
+
+        def fail(item, force):
+            attempted.append(item.id)
+            if item.id == 2:
+                item.price_last_fetched_at = main.utc_now().isoformat()
+                return True
+            raise RuntimeError("no price")
+
+        with patch.object(main, "engine", engine), patch.object(main, "_pricing_refresh_cursor", None), patch.object(
+            main, "_pricing_blocked_until", {}
+        ), patch.object(main, "fetch_and_store_price_data_for_item", side_effect=fail):
+            assert main.refresh_due_price_data(limit=2) == 1
+            assert main.refresh_due_price_data(limit=2) == 0
+        assert attempted == [1, 2, 3, 4]
+    finally:
+        engine.dispose()
+
+
+def test_scheduled_refresh_skips_blocked_provider_but_continues_other_categories(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'blocked-refresh.db'}")
+    main.SQLModel.metadata.create_all(engine)
+    try:
+        with Session(engine) as session:
+            session.add_all([
+                main.MediaItem(title="Game 1", category="Games", platform="PS2", genre=""),
+                main.MediaItem(title="Game 2", category="Games", platform="PS2", genre=""),
+                main.MediaItem(title="Album", category="Music", artist="Artist", genre=""),
+            ])
+            session.commit()
+        attempted = []
+
+        def fetch(item, force):
+            attempted.append(item.id)
+            if item.category == "Games":
+                main._pricing_blocked_until["www.pricecharting.com"] = 400
+                raise main.PricingProviderUnavailable(status_code=503, detail="refused")
+            return True
+
+        with patch.object(main, "engine", engine), patch.object(main, "_pricing_refresh_cursor", None), patch.object(
+            main, "_pricing_blocked_until", {}
+        ), patch.object(main.time, "monotonic", return_value=100), patch.object(
+            main, "fetch_and_store_price_data_for_item", side_effect=fetch
+        ):
+            assert main.refresh_due_price_data(limit=3) == 1
+        assert attempted == [1, 3]
+    finally:
+        engine.dispose()
+
+
+def test_price_jobs_defer_blocked_provider_and_resume_after_cooldown(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'deferred-jobs.db'}")
+    main.SQLModel.metadata.create_all(engine)
+    try:
+        with Session(engine) as session:
+            session.add_all([
+                main.MediaItem(id=1, title="Game", category="Games", platform="PS2", genre=""),
+                main.MediaItem(id=2, title="Album", category="Music", artist="Artist", genre=""),
+                main.PriceJob(item_id=1),
+                main.PriceJob(item_id=2),
+            ])
+            session.commit()
+        attempted = []
+        refusal = main.requests.Response()
+        refusal.status_code = 429
+        refusal._content_consumed = True
+
+        def fetch(item, force):
+            attempted.append(item.id)
+            if item.id == 1 and len(attempted) == 1:
+                main.pricing_get("https://www.pricecharting.com/game/ps2/example")
+            item.price_data_json = "{}"
+            return True
+
+        with patch.object(main, "engine", engine), patch.object(main, "_pricing_blocked_until", {}), patch.object(
+            main.time, "monotonic", return_value=100
+        ) as clock, patch.object(main, "_pricing_response_cache", main.OrderedDict()), patch.object(
+            main, "pricing_throttle"
+        ), patch.object(main.requests, "get", return_value=refusal) as get, patch.object(
+            main, "fetch_and_store_price_data_for_item", side_effect=fetch
+        ):
+            assert main.process_next_price_job()
+            with Session(engine) as session:
+                job = session.get(main.PriceJob, 1)
+                assert job.status == "queued"
+                assert "cooldown" in job.message
+            assert main.process_next_price_job()
+            assert not main.process_next_price_job()
+            clock.return_value = 401
+            assert main.process_next_price_job()
+            with Session(engine) as session:
+                assert session.get(main.PriceJob, 1).status == "done"
+                assert session.get(main.PriceJob, 2).status == "done"
+            get.assert_called_once()
+        assert attempted == [1, 2, 1]
+    finally:
+        engine.dispose()
+
+
 def test_price_worker_is_recorded_only_after_start_succeeds():
     worker = Mock()
     worker.start.side_effect = RuntimeError("thread unavailable")
