@@ -9,10 +9,10 @@ collection without approval.
 - [x] Correct HTML content negotiation, cents parsing, provider errors and pricing labels.
 - [x] Add explicit MusicBrainz/Cover Art Archive and optional Discogs pressing selection.
 - [x] Preserve physical-copy titles and personal notes; label digital track listings honestly.
-- [ ] Verify a real MusicBrainz/Cover Art Archive release with artwork after provider availability recovers (MusicBrainz returned 503 and the tested Cover Art Archive release returned 404 on December 28).
-- [ ] Verify real pressing artwork and asking prices through the Fly.io backend using the configured `DISCOGS_USER_TOKEN`; no paid subscription is required by this adapter. This local session did not access the credential.
+- [ ] Verify a real MusicBrainz/Cover Art Archive release with artwork after provider availability recovers (a read-only MusicBrainz search returned no matches, then 503 on December 29; the tested Cover Art Archive release returned 404 on December 28).
+- [ ] Verify real pressing artwork and asking prices through the Fly.io backend using the configured `DISCOGS_USER_TOKEN`; no paid subscription is required by this adapter. The Fly.io health endpoint returned `ok` on December 29, but the collection overview returned HTTP 503 and the release API requires an admin session; this session did not access the credential or have an accessible authenticated browser session.
 - [x] Broaden fixture-backed PriceCharting title/platform/edition coverage across PS2 and PS3; mismatched platform and edition cases are rejected.
-- [ ] Verify additional real public PriceCharting product pages after provider refusals clear; God of War II returned HTTP 403 on December 28, so no further requests were attempted.
+- [ ] Verify additional real public PriceCharting product pages after provider refusals clear; a read-only God of War II product-page check returned HTTP 403 again on December 29, so no further requests were attempted.
 - [x] Make album Fetch Tools use a selected pressing for owned and wish-list items, guard unselected edition artwork/dates, and surface successful partial-provider status notes.
 - [x] Preserve selected-release details and report unavailable artwork when Cover Art Archive times out or refuses requests.
 - [x] Include factual Discogs release notes when supplied by the selected-release API, with explicit source attribution and no generated prose.
@@ -24,7 +24,7 @@ collection without approval.
 - [x] Refine shared card entry timing and horizontal vinyl pop-out, including keyboard focus.
 - [x] Respect reduced motion and provide usable boot fallback/explicit skip. The procedural backdrop was removed; fallback uses a dark background.
 - [x] Add coordinated screen-entry fades across boot, console and library states, respecting reduced-motion preferences.
-- [ ] Finish visual polish on physical desktop/mobile screens; browser viewport checks do not replace device validation.
+- [ ] Finish visual polish on physical desktop/mobile screens; browser viewport checks do not replace device validation. Read-only review on December 29 found no document overflow at 1440x900 or 390x844 on the entry/menu screens, or at 1440x900 on the console selector; the live collection overview returned HTTP 503, so the populated library could not be reviewed.
 - [x] Exercise native touch-protocol cancellation, vertical gestures, and first/last-page boundaries in Chromium mobile emulation.
 - [ ] Validate native touch swipes on the user's iPhone 18 Pro; browser emulation is not a substitute.
 - [ ] Verify/upload supported boot MP4 assets with approval; documented hosted MP4 examples currently return 404. The configured 54 MB MOV played in headless Chromium and Firefox on December 28; real-device performance remains unverified.
