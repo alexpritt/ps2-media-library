@@ -14,18 +14,21 @@ from collections import OrderedDict
 from defusedxml import ElementTree as ET
 import zipfile
 from datetime import datetime, timedelta, timezone
-from urllib.parse import parse_qs, quote, unquote, unquote_to_bytes, urljoin, urlparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
+from uuid import uuid4
 from xml.etree.ElementTree import Element
 
 import requests
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from bs4 import BeautifulSoup
-from sqlalchemy import case, func, text
+from sqlalchemy import text
 from sqlmodel import Field, Session, SQLModel, create_engine, select
 import admin_auth
+import collection
+from collection import MediaItem, MediaPage
 from music_releases import fetch_release, search_releases
 
 DATABASE_PATH = Path(os.getenv("DATABASE_PATH", str(Path(__file__).parent / "media.db")))
@@ -774,40 +777,6 @@ def iter_file_range(file_path: Path, start: int, end: int, chunk_size: int = 102
             remaining -= len(data)
             yield data
 
-class MediaItem(SQLModel, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True)
-    title: str
-    category: str
-    platform: Optional[str] = None
-    genre: str
-    genres: Optional[str] = None
-    release_date: Optional[str] = None
-    year_released: Optional[int] = None
-    rating: Optional[str] = None
-    players: Optional[int] = None
-    cooperative: Optional[str] = None
-    artist: Optional[str] = None
-    publisher: Optional[str] = None
-    format: Optional[str] = None
-    region: Optional[str] = None
-    cover_image: Optional[str] = None
-    spine_image: Optional[str] = None
-    disc_image: Optional[str] = None
-    tags: Optional[str] = None
-    notes: Optional[str] = None
-    star_rating: Optional[int] = None
-    gameplay_rating: Optional[int] = None
-    plot_rating: Optional[int] = None
-    price_data_json: Optional[str] = None
-    price_last_fetched_at: Optional[str] = None
-
-
-class MediaPage(SQLModel):
-    items: List[MediaItem]
-    nextAfter: Optional[int]
-    throughId: Optional[int]
-
-
 class WishlistPriceFetchRequest(SQLModel):
     title: str
     category: str
@@ -894,6 +863,11 @@ class SyncedWishlistChange(SQLModel):
 class WishlistTransferRecord(SQLModel, table=True):
     wishlist_kind: str = Field(primary_key=True)
     wishlist_id: str = Field(primary_key=True)
+
+
+class MediaShareLink(SQLModel, table=True):
+    token: str = Field(primary_key=True)
+    item_id: int = Field(unique=True, index=True)
 
 
 class PriceJob(SQLModel, table=True):
@@ -1157,6 +1131,11 @@ def ensure_synced_wishlist_table() -> None:
         SyncedWishlistEntry.__table__.create(connection, checkfirst=True)
 
 
+def ensure_media_share_link_table() -> None:
+    with engine.begin() as connection:
+        MediaShareLink.__table__.create(connection, checkfirst=True)
+
+
 _migration_lock = threading.Lock()
 
 
@@ -1176,6 +1155,7 @@ def schema_migrations() -> tuple:
         (12, ensure_system_is_cartridge_inferred_column),
         (13, ensure_system_display_order_column),
         (14, ensure_synced_wishlist_table),
+        (15, ensure_media_share_link_table),
     )
 
 
@@ -3993,13 +3973,17 @@ def process_next_price_job() -> bool:
 
     candidate = MediaItem(**snapshot)
     message = None
+    failure_reason = None
     try:
         if not fetch_and_store_price_data_for_item(candidate, force=True):
             message = "No price was available from the provider."
+            failure_reason = "no_price"
     except Exception:
         logger.exception("Price enrichment failed for item %s", snapshot["id"])
         message = "The price provider failed. Retry when it is available."
+        failure_reason = "provider_error"
 
+    event = None
     with Session(engine) as session:
         session.exec(text("BEGIN IMMEDIATE"))
         job = session.get(PriceJob, snapshot["id"])
@@ -4016,10 +4000,12 @@ def process_next_price_job() -> bool:
             job.status = "superseded"
             job.message = "The item changed before the price lookup completed."
             session.add(job)
+            event = {"event": "price_job.superseded", "item_id": snapshot["id"]}
         elif message:
             job.status = "failed"
             job.message = message
             session.add(job)
+            event = {"event": "price_job.failed", "item_id": snapshot["id"], "reason": failure_reason}
         else:
             item.price_data_json = candidate.price_data_json
             item.price_last_fetched_at = candidate.price_last_fetched_at
@@ -4028,15 +4014,20 @@ def process_next_price_job() -> bool:
             session.add(item)
             session.add(job)
         session.commit()
+    if event:
+        logger.warning("%s", json.dumps(event))
     return True
 
 
 def recover_price_jobs() -> None:
     with Session(engine) as session:
-        for job in session.exec(select(PriceJob).where(PriceJob.status == "running")).all():
+        jobs = session.exec(select(PriceJob).where(PriceJob.status == "running")).all()
+        for job in jobs:
             job.status = "queued"
             session.add(job)
         session.commit()
+    if jobs:
+        logger.warning("%s", json.dumps({"event": "price_jobs.recovered", "count": len(jobs)}))
 
 
 def price_job_loop() -> None:
@@ -4049,21 +4040,22 @@ def price_job_loop() -> None:
             if process_next_price_job():
                 continue
         except Exception:
-            logger.exception("Price job worker failed")
+            logger.exception("%s", json.dumps({"event": "price_job.worker_error"}))
             needs_recovery = True
         time.sleep(5)
 
 
-_price_job_worker_started = False
+_price_job_worker: Optional[threading.Thread] = None
 
 
 def start_price_job_worker() -> None:
-    global _price_job_worker_started
-    if _price_job_worker_started or not ENABLE_PRICE_AUTO_REFRESH:
+    global _price_job_worker
+    if _price_job_worker is not None or not ENABLE_PRICE_AUTO_REFRESH:
         return
     recover_price_jobs()
-    _price_job_worker_started = True
-    threading.Thread(target=price_job_loop, daemon=True, name="price-job-worker").start()
+    worker = threading.Thread(target=price_job_loop, daemon=True, name="price-job-worker")
+    worker.start()
+    _price_job_worker = worker
 
 
 @app.on_event("startup")
@@ -4092,6 +4084,36 @@ def list_price_jobs(authorization: Optional[str] = Header(default=None)) -> List
     require_admin(authorization)
     with Session(engine) as session:
         return session.exec(select(PriceJob).where(PriceJob.status != "done").order_by(PriceJob.item_id)).all()
+
+
+@app.get("/api/admin/price-job-status")
+def price_job_status(response: Response, authorization: Optional[str] = Header(default=None)) -> dict:
+    require_admin(authorization)
+    if not ENABLE_PRICE_AUTO_REFRESH:
+        worker = "disabled"
+    elif _price_job_worker is not None and _price_job_worker.is_alive():
+        worker = "running"
+    else:
+        worker = "stopped"
+    with Session(engine) as session:
+        jobs = session.exec(select(PriceJob).where(PriceJob.status != "done").order_by(PriceJob.item_id)).all()
+    response.headers["Cache-Control"] = "no-store"
+    return {"worker": worker, "jobs": jobs}
+
+
+@app.get("/api/collection/overview")
+def collection_overview(response: Response) -> dict:
+    return collection.collection_overview(engine, response)
+
+
+@app.get("/api/collection/index", response_model=List[collection.CollectionIndexItem])
+def collection_index(category: Literal["Games", "Music"], platform: Optional[str] = None) -> Response:
+    return collection.collection_index(engine, category, platform)
+
+
+@app.get("/api/collection/page", response_model=List[MediaItem])
+def collection_page(ids: List[int] = Query(...)) -> Response:
+    return collection.collection_page(engine, ids)
 
 
 @app.post("/api/admin/price-jobs/{item_id}/retry")
@@ -4126,124 +4148,15 @@ def read_media(
     through_id: Optional[int] = Query(default=None, ge=1),
     page_size: int = Query(default=100, ge=1, le=500),
 ) -> Response:
-    with Session(engine) as session:
-        artwork_fields = ("cover_image", "spine_image", "disc_image")
-        preferences = {entry.strip() for entry in (prefer or "").split(",")}
-        references = "artwork=references" in preferences
-        paged = "collection=paged" in preferences
-        if not paged and (after_id is not None or through_id is not None):
-            raise HTTPException(status_code=422, detail="A paged collection request is required")
-        if paged and ((after_id is None) != (through_id is None) or (
-            after_id is not None and through_id is not None and after_id > through_id
-        )):
-            raise HTTPException(status_code=422, detail="Invalid collection cursor")
-        if references:
-            columns = []
-            for name in MediaItem.__fields__:
-                column = getattr(MediaItem, name)
-                if name in artwork_fields:
-                    embedded = func.substr(column, 1, 11) == "data:image/"
-                    columns.extend([
-                        case((embedded, None), else_=column).label(name),
-                        case((embedded, True), else_=False).label(f"_{name}_embedded"),
-                    ])
-                else:
-                    columns.append(column)
-            query = select(*columns)
-        else:
-            query = select(MediaItem)
-        if category:
-            query = query.where(MediaItem.category == category)
-        if platform:
-            query = query.where(MediaItem.platform == platform)
-        if genre:
-            query = query.where(MediaItem.genre == genre)
-        if year_min is not None:
-            query = query.where(MediaItem.year_released >= year_min)
-        if year_max is not None:
-            query = query.where(MediaItem.year_released <= year_max)
-        if players is not None:
-            query = query.where(MediaItem.players == players)
-        if search:
-            like_term = f"%{search}%"
-            query = query.where(
-                (MediaItem.title.ilike(like_term))
-                | (MediaItem.artist.ilike(like_term))
-                | (MediaItem.publisher.ilike(like_term))
-                | (MediaItem.genre.ilike(like_term))
-                | (MediaItem.genres.ilike(like_term))
-                | (MediaItem.cooperative.ilike(like_term))
-                | (MediaItem.tags.ilike(like_term))
-                | (MediaItem.notes.ilike(like_term))
-            )
-        def serialize_item(item) -> dict:
-            if not references:
-                return item.dict()
-            data = dict(item._mapping)
-            for field in artwork_fields:
-                if data.pop(f"_{field}_embedded"):
-                    data[field] = f"/api/media/{data['id']}/artwork/{field}"
-            return data
-
-        if paged:
-            bound = through_id
-            if bound is None:
-                bound = session.execute(query.with_only_columns(func.max(MediaItem.id))).scalar_one()
-            if bound is None:
-                return JSONResponse({"items": [], "nextAfter": None, "throughId": None}, headers={"Vary": "Prefer"})
-            query = query.where(MediaItem.id <= bound)
-            if after_id is not None:
-                query = query.where(MediaItem.id > after_id)
-            rows = session.exec(query.order_by(MediaItem.id).limit(page_size + 1)).all()
-            items = [serialize_item(item) for item in rows[:page_size]]
-            next_after = items[-1]["id"] if len(rows) > page_size else None
-            return JSONResponse(
-                {"items": items, "nextAfter": next_after, "throughId": bound}, headers={"Vary": "Prefer"}
-            )
-
-        def stream_items() -> Iterator[bytes]:
-            with Session(engine) as stream_session:
-                items = stream_session.exec(query.execution_options(yield_per=1))
-                yield b"["
-                first = True
-                for item in items:
-                    if not first:
-                        yield b","
-                    yield json.dumps(serialize_item(item)).encode("utf-8")
-                    first = False
-                yield b"]"
-
-        return StreamingResponse(stream_items(), media_type="application/json", headers={"Vary": "Prefer"})
+    return collection.read_media(
+        engine, category, platform, genre, year_min, year_max, players, search,
+        prefer, after_id, through_id, page_size,
+    )
 
 
 @app.get("/api/media/{item_id}/artwork/{field}")
 def read_media_artwork(item_id: int, field: Literal["cover_image", "spine_image", "disc_image"]) -> Response:
-    column = getattr(MediaItem, field)
-    with Session(engine) as session:
-        artwork = session.exec(select(column).where(MediaItem.id == item_id)).first()
-    if not artwork or not artwork.startswith("data:image/"):
-        raise HTTPException(status_code=404, detail="Embedded artwork not found")
-    header, separator, encoded = artwork.partition(",")
-    parts = header[5:].split(";")
-    media_type = parts[0].lower()
-    if not separator or not re.fullmatch(r"image/[a-z0-9.+-]+", media_type):
-        raise HTTPException(status_code=422, detail="Invalid embedded artwork")
-    try:
-        content = unquote_to_bytes(encoded)
-        if "base64" in [part.lower() for part in parts[1:]]:
-            content = re.sub(rb"[\t\n\f\r ]", b"", content)
-            if len(content) % 4 == 0:
-                content = content.removesuffix(b"==").removesuffix(b"=")
-            if len(content) % 4 == 1 or not re.fullmatch(rb"[A-Za-z0-9+/]*", content):
-                raise ValueError("Invalid base64 artwork")
-            content = base64.b64decode(content + b"=" * (-len(content) % 4), validate=True)
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(status_code=422, detail="Invalid embedded artwork") from exc
-    return Response(content, media_type=media_type, headers={
-        "Cache-Control": "no-store",
-        "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'",
-        "X-Content-Type-Options": "nosniff",
-    })
+    return collection.read_media_artwork(engine, item_id, field)
 
 
 @app.get("/api/media/{item_id}", response_model=MediaItem)
@@ -4252,6 +4165,39 @@ def read_media_item(item_id: int) -> MediaItem:
         item = session.get(MediaItem, item_id)
         if not item:
             raise HTTPException(status_code=404, detail="Media item not found")
+        return item
+
+
+@app.post("/api/media/{item_id}/share-link")
+def create_media_share_link(item_id: int) -> dict:
+    with Session(engine) as session:
+        session.exec(text("BEGIN IMMEDIATE"))
+        if not session.get(MediaItem, item_id):
+            raise HTTPException(status_code=404, detail="Media item not found")
+        link = session.exec(select(MediaShareLink).where(MediaShareLink.item_id == item_id)).first()
+        if not link:
+            link = MediaShareLink(token=uuid4().hex, item_id=item_id)
+            session.add(link)
+            session.commit()
+        return {"token": link.token}
+
+
+@app.get("/api/shared-media/{token}", response_model=MediaItem)
+def read_shared_media(token: str, response: Response) -> MediaItem:
+    if not re.fullmatch(r"[a-f0-9]{32}", token):
+        raise HTTPException(
+            status_code=404, detail="Shared item not found", headers={"Cache-Control": "no-store"}
+        )
+    with Session(engine) as session:
+        item = session.exec(
+            select(MediaItem).join(MediaShareLink, MediaShareLink.item_id == MediaItem.id)
+            .where(MediaShareLink.token == token)
+        ).first()
+        if not item:
+            raise HTTPException(
+                status_code=404, detail="Shared item not found", headers={"Cache-Control": "no-store"}
+            )
+        response.headers["Cache-Control"] = "no-store"
         return item
 
 
@@ -4315,6 +4261,9 @@ def update_media_item(item_id: int, updated: MediaItem, authorization: Optional[
         if not item:
             raise HTTPException(status_code=404, detail="Media item not found")
         item_data = updated.dict(exclude_unset=True)
+        if "id" in item_data and item_data["id"] != item_id:
+            raise HTTPException(status_code=422, detail="Media item ID cannot be changed")
+        item_data.pop("id", None)
         for key, value in item_data.items():
             setattr(item, key, value)
         session.add(item)
@@ -4326,12 +4275,16 @@ def update_media_item(item_id: int, updated: MediaItem, authorization: Optional[
 def delete_media_item(item_id: int, authorization: Optional[str] = Header(default=None)) -> dict:
     require_admin(authorization)
     with Session(engine) as session:
+        session.exec(text("BEGIN IMMEDIATE"))
         item = session.get(MediaItem, item_id)
         if not item:
             raise HTTPException(status_code=404, detail="Media item not found")
         job = session.get(PriceJob, item_id)
         if job:
             session.delete(job)
+        link = session.exec(select(MediaShareLink).where(MediaShareLink.item_id == item_id)).first()
+        if link:
+            session.delete(link)
         session.delete(item)
         session.commit()
         return {"success": True}

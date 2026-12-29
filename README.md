@@ -34,10 +34,11 @@ Unfinished follow-up work is tracked in [TODO.md](TODO.md).
 - Reduced-motion preferences disable decorative animation and skip video playback. If the boot video is unavailable, the library choices remain usable against a dark background; an explicit Skip intro button remains available.
 - First visits play the boot intro from the beginning. Returning visitors and navigation back to the menu resume the video at six seconds, unless reduced motion is enabled.
 - Browser regression tests now run in both Chromium and Firefox.
+- Owned-item details offer **Copy link**. Links are public, remain stable for the item's lifetime, and stop working when it is deleted; wish-list entries do not have share links. Creating a link writes one small record on first use. If clipboard access is blocked, copy the address from the browser instead.
 
 - Fetch lookups use LaunchBox's current path-based search, require the requested console and sequel number, and retry physical-copy labels against the base title. Album lookups omit physical edition labels without renaming stored copies.
 - Deezer can return multiple releases of the same album. For a multiple-match error, open the album editor and select a release from the album search suggestions; the app does not guess a release.
-- The app requests collection metadata in pages of 100 and loads embedded artwork separately. It still accumulates all matching metadata in the browser for existing search, filters, and totals; this is not on-demand loading of only the visible page. The initial maximum ID bounds the scan, but concurrent updates, deletions, and ID reuse can affect its results. API clients that do not opt in still receive the original streamed JSON array with embedded artwork.
+- Anonymous startup loads a lightweight game-count and CIB-total overview rather than the full collection. Opening a library requests its metadata in pages of 100 and loads embedded artwork separately; admin sessions also load all collection metadata for management. Superseded requests are cancelled, including when leaving a loading library. The browser still accumulates all matching library metadata for existing search, filters, and totals; this is not on-demand loading of only the visible page. The browser reuses the title sort until the library data changes rather than sorting again for each search or filter. The initial maximum ID bounds the scan, but concurrent updates, deletions, and ID reuse can affect its results. API clients that do not opt in still receive the original streamed JSON array with embedded artwork.
 - LaunchBox metadata downloads and XML expansion are limited to 64 MiB and parsed incrementally to protect the small backend instance from memory exhaustion.
 
 - 💰 **Pricing system** — per-item price data fetched from PriceCharting (games: Loose / CIB / New) and Discogs (music: Standard / Limited Ed.); prices stored in `price_data_json` on each MediaItem with `price_last_fetched_at` timestamp. Background auto-refresh every 6 hours (configurable).
@@ -62,6 +63,10 @@ Unfinished follow-up work is tracked in [TODO.md](TODO.md).
 - Database: SQLite
 - Hosting model: Cloudflare Pages (frontend) + Fly.io (backend)
 
+Collection models and read queries live in `backend/collection.py`; `backend/main.py` owns the API routes and passes the active database engine to them.
+
+For future on-demand library loading, `GET /api/collection/index?category=Games` (optionally with `platform`) returns the search/filter fields and per-item CIB or Standard value without artwork or full pricing JSON. `GET /api/collection/page?ids=1&ids=2` returns full metadata for 1–100 distinct IDs in requested order, with embedded artwork represented by separate URLs; it returns 404 rather than a partial page if an item is missing. Both responses are `no-store`. These requests are not an atomic snapshot: concurrent edits, deletions, or ID reuse can make an index stale. The current frontend does not use these endpoints yet.
+
 ## Quick Start
 
 ### 1) Backend
@@ -70,7 +75,7 @@ Unfinished follow-up work is tracked in [TODO.md](TODO.md).
 cd backend
 python -m venv .venv
 .venv\Scripts\activate
-pip install -r requirements.txt
+pip install --require-hashes -r requirements.txt
 $env:ADMIN_PASSWORD = "choose-a-strong-password"
 python -m uvicorn main:app --host 127.0.0.1 --port 8000
 ```
@@ -92,7 +97,7 @@ Removing a system does not delete its games or wish-list entries. Re-add a syste
 Renaming a system updates its owned games and synced game wish-list entries. Browser-only or pending wish-list edits may need manual review.
 New systems, including console wish-list transfers, must have unique names ignoring case because games reference systems by name. Existing duplicate names are left untouched; resolve ambiguity before renaming.
 If a library cannot be loaded, the app shows an error and a Retry button rather than treating it as empty.
-The console overview also marks collection totals unavailable and offers Retry if the collection-wide request fails.
+The console overview also marks collection totals unavailable and offers Retry if its overview request fails. Admin management reports collection-data failures and offers a retry before opening management tools.
 If the system list cannot be loaded, the app warns that the displayed list may be outdated, retains the last verified list when available, and blocks system-manager changes until Retry succeeds.
 System Manager lists loaded games whose platform does not exactly match an owned system name, including case or whitespace differences. Edit those platforms or re-add a matching system; the app does not automatically rewrite them.
 
@@ -103,6 +108,8 @@ If stored wish-list data is malformed, has missing names or titles, or has missi
 
 Editing a game or music wish-list entry preserves its pricing and other metadata not exposed by the editor.
 Moving an entry into the collection retains its existing metadata and saved pricing. New items without pricing are saved immediately and receive a durable background price lookup; Admin Hub shows pending or failed jobs and allows retry. A result is not applied if the item or its price changed while the lookup was running. Jobs resume after a restart. The worker runs only when `ENABLE_PRICE_AUTO_REFRESH` is enabled and requires a single backend process.
+The Admin Hub checks price-job status when opened and warns about failed or superseded jobs and a disabled or stopped worker. Use **Refresh job status** for a fresh snapshot and retry individual jobs after reviewing them. A running thread does not prove that a provider or job is making progress. This in-app warning is not an external notification; configure independent uptime and log monitoring for operational alerts.
+The backend emits warning-level JSON log messages for `price_job.failed`, `price_job.superseded`, and `price_jobs.recovered`, and an exception log with the `price_job.worker_error` event if the worker loop fails. These events contain item IDs, failure categories, or recovery counts, not item titles or notes. Other diagnostic logs, including exception tracebacks, may contain provider details. Configure a log collector and alerts for these events separately; log messages do not detect a hung worker or guarantee notification delivery.
 Transfers prevent concurrent submissions in the same tab and skip entries already confirmed as added in that tab. For transfers using the updated app, the server also records the wish-list ID in the same transaction as the owned item. A retry of that ID is rejected even after a reload or deletion of the owned item; check the library before removing the wish-list entry. To deliberately add it again after review, create a new wish-list entry. The subsequent wish-list removal syncs separately; if the entry changed on another device, review the conflict.
 This durable protection does not cover transfers sent by older tabs or transfers completed before this update. Always check the library after an unconfirmed result. Console and music transfers retain an entry if it changed before the coordinated removal.
 Bulk uploads are not protected against duplicate submissions. If a response is lost, the server errors, or a successful response is invalid, the result is unconfirmed: check the library before retrying that line. The app does not automatically retry another upload endpoint.
@@ -120,6 +127,15 @@ npm run build
 ```
 
 For browser tests, run `npm run test:e2e` from `frontend`. Install missing browser binaries with `npx playwright install chromium firefox`. Use `-- --project=firefox` or `-- --project=chromium` for a single browser. Tests use a temporary database and dedicated ports 14765 and 18765; the run stops if either port is already in use. Test results are kept in unique `frontend/test-results` subdirectories. The repository-level `.venv` must have the backend dependencies installed.
+
+Backend direct dependencies are maintained in `backend/requirements.in` and `backend/requirements-dev.in`. Their generated `.txt` files pin transitive versions and distribution hashes; CI and the container require matching hashes and prebuilt wheels. To update them, use Python 3.11 and `uv==0.9.9`, then run from `backend`:
+
+```bash
+uv pip compile --universal --python-version 3.11 --generate-hashes --no-header --output-file requirements.txt requirements.in
+uv pip compile --universal --python-version 3.11 --generate-hashes --no-header --output-file requirements-dev.txt requirements-dev.in
+```
+
+Add `--upgrade` when deliberately updating all resolved versions. Review and test both lock files together. Python 3.12 on Windows may need a compiler to build dependencies without a matching wheel; CI and the deployed container use Python 3.11 and reject source builds. The lock files do not pin the Python image or package installer itself.
 
 ## Environment Notes
 
@@ -143,9 +159,19 @@ Set `VITE_BOOT_MOBILE_SRC` to an existing, verified H.264/AAC MP4 so mobile and 
 - Keep local databases and environment files out of the backend Docker build context; the backend `.dockerignore` excludes them.
 - Startup applies recorded, resumable SQLite schema migrations. Back up the database before deploying; an older application refuses to open a database with newer recorded migrations. Run one backend process against the volume.
 
+## Availability monitoring
+
+After the Availability workflow is added to the default branch and Actions are enabled, it checks the public API health endpoint and frontend HTML at minutes 7 and 37 of each hour UTC. The workflow can also be started manually in the Actions tab. It makes read-only requests, retries each check three times, and fails the affected job if none succeeds. To prevent forks from monitoring the original site, it runs only in `alexpritt/ps2-media-library`; update the repository guard and URLs in `.github/workflows/availability.yml` if ownership or deployed hosts change.
+
+Enable GitHub Actions failure notifications for the scheduled-workflow actor and verify delivery after activation. GitHub sends scheduled-workflow notifications to the workflow creator or the user who last changed the schedule or re-enabled it; see [GitHub's notification guidance](https://docs.github.com/en/actions/concepts/workflows-and-actions/notifications-for-workflow-runs). The schedule runs only from the default branch, can be delayed or dropped, and is automatically disabled in a public repository after 60 days without repository activity. Check the Actions tab periodically and use a separate monitoring service if dependable alert delivery is required.
+
+The API check verifies its public health response; the frontend check verifies that an HTML app shell and module-script reference are present. They do not execute the app, check individual assets, verify background-job progress or backup freshness, or guarantee that notifications were delivered. The workflow is not active until these local changes are published and enabled.
+
 ## Backups
 
 Back up the SQLite database separately from unsynced browser wish-list data. Run `python backend/backup_database.py <database-path> <new-backup-path>` to create an online snapshot and check its integrity. The destination must not already exist. Schedule it separately and copy backups off the application volume; this script does not schedule or upload them. Test a restore by using the same command to copy a backup to a new database path. Stop all writers and preserve the current database before replacing it with a verified restore. Do not copy only a live database file while writes are occurring.
+
+On the machine or storage mount holding a completed, standalone backup, run `python backend/check_backup.py <backup-path> --max-age-hours 24` with an age appropriate to your schedule. Publish a snapshot to its monitored path only after it has finished copying. The check exits nonzero if the file is missing, too old, more than one minute in the future, has a SQLite WAL or rollback journal, fails SQLite's quick check, or lacks tables required by the current application. It reads the backup without changing it. Schedule this check and configure an alert for a nonzero exit; neither scheduling nor alert delivery is automatic. Modification time can change when files are copied or touched, and this check does not prove that the contents are complete or recent, that an off-site copy exists, or that a restore will work. Older schema backups may lack required tables and need separate migration during a restore rehearsal. Continue to rehearse restores in isolation.
 
 Synced console and music wish lists are included in database backups, but browser-only game entries, unsynced edits, and unresolved browser conflicts are not. Before clearing site data, changing browsers, or deploying the sync update, use the browser's developer tools to save the values of `ps2-console-wishlist`, `ps2-console-wishlist-coordinated-v1`, `ps2-music-wishlist`, `ps2-music-wishlist-coordinated-v1`, `ps2-game-wishlist`, and each `ps2-game-wishlist-change-*` key for the app's origin. The coordinated documents contain current entries, pending deletions, sync baselines, and unresolved conflicts; the older keys are retained for migration and reconciliation. Do not include the admin token. Close app tabs and compare with current data before restoring saved values so newer edits are not overwritten. If a previously observed server record is missing, older, or differs at the same revision, sync stops instead of silently accepting it; preserve both copies for manual recovery.
 

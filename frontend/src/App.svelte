@@ -4,7 +4,8 @@
   import type { TransitionConfig } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import type { MediaItem, EditableSystem } from './types';
-  import { fetchCollection, mediaWithArtworkUrls, omitUnchangedArtwork, type GameArtField } from './collection';
+  import { fetchCollection, isCollectionItem, isCollectionOverview, mediaWithArtworkUrls, omitUnchangedArtwork, type CollectionOverview, type GameArtField } from './collection';
+  import { matchesLibrarySearch } from './librarySearch';
   import { createLocalWishlistStore, sameWishlistValue } from './localWishlist';
   import MusicReleasePicker, { type MusicReleaseData } from './MusicReleasePicker.svelte';
   import type { LocalWishlistConflict, LocalWishlistDocument, LocalWishlistEntry, SyncedWishlistConflict } from './localWishlist';
@@ -150,6 +151,16 @@
     status: 'queued' | 'running' | 'failed' | 'superseded';
     message: string | null;
   };
+  type PriceWorkerState = 'disabled' | 'running' | 'stopped';
+
+  function isPriceJob(value: unknown): value is PriceJob {
+    if (!value || typeof value !== 'object') return false;
+    if (!('item_id' in value) || typeof value.item_id !== 'number'
+      || !Number.isSafeInteger(value.item_id) || value.item_id < 1) return false;
+    if (!('status' in value) || (value.status !== 'queued' && value.status !== 'running'
+      && value.status !== 'failed' && value.status !== 'superseded')) return false;
+    return 'message' in value && (value.message === null || typeof value.message === 'string');
+  }
 
   type FetchToolState = {
     running: boolean;
@@ -297,6 +308,23 @@
     return `${API_BASE_URL.replace(/\/$/, '')}${path}`;
   }
 
+  type SharedItemLink = { kind: 'none' } | { kind: 'invalid' } | { kind: 'item'; token: string };
+
+  function readSharedItemLink(): SharedItemLink {
+    const values = new URL(window.location.href).searchParams.getAll('item');
+    if (!values.length) return { kind: 'none' };
+    if (values.length !== 1 || !/^[a-f0-9]{32}$/.test(values[0])) return { kind: 'invalid' };
+    return { kind: 'item', token: values[0] };
+  }
+
+  const initialSharedItem = readSharedItemLink();
+  let sharedItemLoading = initialSharedItem.kind === 'item';
+  let sharedItemError = initialSharedItem.kind === 'invalid' ? 'This item link is invalid.' : '';
+  let sharedItemRetryToken: string | null = initialSharedItem.kind === 'item' ? initialSharedItem.token : null;
+  let sharedItemRequestId = 0;
+  let sharedItemAbort: AbortController | null = null;
+  let shareLinkMessage = '';
+
   let stage: Stage = 'boot';
   let category: Category | null = null;
   let selectedConsole: string | null = null;
@@ -393,9 +421,15 @@
   let page = 0;
   let itemsPerPage = 15;
   let viewportWidth = 0;
+  let collectionOverview: CollectionOverview | null = null;
+  let overviewLoadState: 'loading' | 'ready' | 'error' = 'loading';
+  let overviewLoadRequestId = 0;
+  let overviewLoadAbort: AbortController | null = null;
   let allMediaLoadRequestId = 0;
+  let allMediaLoadAbort: AbortController | null = null;
   let allMediaLoadState: 'loading' | 'ready' | 'error' = 'loading';
   let mediaLoadRequestId = 0;
+  let mediaLoadAbort: AbortController | null = null;
   let libraryLoading = false;
   let libraryLoadError = '';
 
@@ -428,6 +462,9 @@
   let priceJobsLoaded = false;
   let priceJobsBusy = false;
   let priceJobsError = '';
+  let priceWorkerState: PriceWorkerState | null = null;
+  let priceJobsRequestId = 0;
+  $: priceJobsNeedingAttention = priceJobs.filter((job) => job.status === 'failed' || job.status === 'superseded').length;
   let adminError = '';
   let adminMessage = '';
   let wishlistTransferError: { kind: WishlistKind; wishlistId: string; message: string } | null = null;
@@ -631,22 +668,22 @@
     if (consoleHeaderSwapTimeout) clearTimeout(consoleHeaderSwapTimeout);
     consoleHeaderSwapTimeout = null;
   }
-  $: totalGameLibraryCount = allMedia.filter((item) => item.category === 'Games').length;
+  $: totalGameLibraryCount = collectionOverview?.totalGames ?? 0;
   $: totalConsoleWishlistCount = consoleWishlist.length;
-  $: consoleOverviewStatus = libraryView === 'wishlist' || allMediaLoadState === 'ready'
+  $: consoleOverviewStatus = libraryView === 'wishlist' || overviewLoadState === 'ready'
     ? ''
-    : allMediaLoadState === 'loading' ? 'LOADING COLLECTION...' : 'COLLECTION UNAVAILABLE';
+    : overviewLoadState === 'loading' ? 'LOADING COLLECTION...' : 'COLLECTION UNAVAILABLE';
   $: consoleLibraryCountLabel = consoleOverviewStatus || (libraryView === 'wishlist'
     ? `${totalConsoleWishlistCount} ${totalConsoleWishlistCount === 1 ? 'Console' : 'Consoles'} on Wish List`
     : `${totalGameLibraryCount} ${totalGameLibraryCount === 1 ? 'Game' : 'Games'} in Library`);
   $: hoveredConsoleGameCount = hoveredConsole
     ? (libraryView === 'wishlist'
       ? gameWishlist.filter((item) => item.platform === hoveredConsole).length
-      : allMedia.filter((item) => item.category === 'Games' && item.platform === hoveredConsole).length)
+      : collectionOverview?.platformCounts.find((entry) => entry.platform === hoveredConsole)?.count ?? 0)
     : stage === 'console' && selectedConsole
       ? (libraryView === 'wishlist'
         ? gameWishlist.filter((item) => item.platform === selectedConsole).length
-        : allMedia.filter((item) => item.category === 'Games' && item.platform === selectedConsole).length)
+        : collectionOverview?.platformCounts.find((entry) => entry.platform === selectedConsole)?.count ?? 0)
       : null;
   $: hoveredConsoleCountLabel = consoleOverviewStatus || (hoveredConsoleGameCount !== null
     ? libraryView === 'wishlist'
@@ -747,16 +784,17 @@
   }`;
   $: consoleOwnedGamesCostTotal = libraryView === 'wishlist'
     ? wishlistConsoleGamesCostTotal
-    : sumCollectionCibOrStandard(allMedia.filter((item) => item.category === 'Games'), false);
-  $: consoleOwnedGamesCostLabel = `CIB TOTAL ${allMediaLoadState !== 'ready'
-    ? allMediaLoadState === 'loading' ? 'LOADING' : 'UNAVAILABLE'
+    : collectionOverview?.cibTotal ?? 0;
+  $: consoleOwnedGamesCostLabel = `CIB TOTAL ${overviewLoadState !== 'ready'
+    ? overviewLoadState === 'loading' ? 'LOADING' : 'UNAVAILABLE'
     : formatCurrencyCompact(consoleOwnedGamesCostTotal)}`;
   $: libraryGridKey = `${libraryView}-${category ?? ''}-${selectedConsole ?? ''}-${librarySearch.trim().toLowerCase()}-${libraryPlayersFilter ?? 'all'}-${libraryStarFilter ?? 'all'}-${page}`;
   $: libraryHasFilters = !!librarySearch.trim() || libraryPlayersFilter !== null || libraryStarFilter !== null;
   $: selectedCategory = { category: category ?? 'Games', platform: selectedConsole ?? activeConsole.name };
+  $: sortedMedia = [...media].sort((a, b) => a.title.localeCompare(b.title));
   $: filteredMedia = (() => {
     const q = librarySearch.trim().toLowerCase();
-    let result = [...media].sort((a, b) => a.title.localeCompare(b.title));
+    let result = sortedMedia;
     if (q) {
       result = result.filter((item) => matchesLibrarySearch(item, q));
     }
@@ -4014,37 +4052,6 @@
     }
   }
 
-  function librarySearchTokens(item: MediaItem) {
-    const tokens: string[] = [];
-    const push = (...values: Array<string | number | null | undefined>) => {
-      for (const value of values) {
-        const text = String(value ?? '').trim();
-        if (text) tokens.push(text.toLowerCase());
-      }
-    };
-
-    push(item.title, item.platform, item.genre, item.genres, item.publisher, item.artist, item.rating, item.cooperative, item.release_date, item.notes, item.tags);
-    if (item.year_released != null) push(String(item.year_released));
-
-    if (item.players != null) {
-      push(
-        String(item.players),
-        `${item.players} player`,
-        `${item.players} players`,
-        `players ${item.players}`,
-        `player count ${item.players}`,
-      );
-    }
-
-    return tokens;
-  }
-
-  function matchesLibrarySearch(item: MediaItem, query: string) {
-    if (!query) return true;
-    const tokens = librarySearchTokens(item);
-    return tokens.some((token) => token.includes(query));
-  }
-
   function renderStars(value: number | null, max = 5): string {
     if (value == null) return '';
     const filled = Math.max(0, Math.min(max, Math.round(value)));
@@ -5366,6 +5373,112 @@
     };
   }
 
+  function navigationUrl() {
+    const url = new URL(window.location.href);
+    url.searchParams.delete('item');
+    return `${url.pathname}${url.search}${url.hash}`;
+  }
+
+  function cancelSharedItemLoad() {
+    sharedItemRequestId += 1;
+    sharedItemAbort?.abort();
+    sharedItemAbort = null;
+    sharedItemLoading = false;
+    sharedItemError = '';
+  }
+
+  async function loadSharedItem(token: string, targetPage = 0) {
+    cancelMediaLoad();
+    cancelSharedItemLoad();
+    const requestId = sharedItemRequestId;
+    const controller = new AbortController();
+    sharedItemAbort = controller;
+    sharedItemRetryToken = token;
+    sharedItemLoading = true;
+    try {
+      const response = await fetch(apiPath(`/api/shared-media/${token}`), { signal: controller.signal });
+      if (response.status === 404) throw new Error('This item is no longer available.');
+      if (!response.ok) throw new Error(`Could not load this item (${response.status}).`);
+      const item: unknown = await response.json();
+      if (!isCollectionItem(item) || (item.category !== 'Games' && item.category !== 'Music')) {
+        throw new Error('The server returned an invalid item.');
+      }
+      if (requestId !== sharedItemRequestId) return;
+      category = item.category;
+      selectedConsole = item.category === 'Games' ? item.platform : null;
+      selectedWishlistItem = null;
+      selectedWishlistConsole = null;
+      libraryView = 'owned';
+      selectedItem = applyLocalStarRatingOverrides([item])[0];
+      stage = 'details';
+      page = targetPage;
+      pageDirection = 0;
+      bootTextVisible = true;
+      shareLinkMessage = '';
+      sharedItemLoading = false;
+      sharedItemAbort = null;
+      history.replaceState(currentHistoryState(), '', window.location.href);
+      void loadMedia(category, selectedConsole, false);
+    } catch (error) {
+      if (requestId !== sharedItemRequestId) return;
+      console.error('Could not open shared item:', error);
+      sharedItemLoading = false;
+      sharedItemAbort = null;
+      sharedItemError = error instanceof Error ? error.message : 'Could not load this item.';
+    }
+  }
+
+  function leaveSharedItem() {
+    cancelMediaLoad();
+    cancelSharedItemLoad();
+    sharedItemRetryToken = null;
+    stage = 'boot';
+    category = null;
+    selectedConsole = null;
+    selectedItem = null;
+    selectedWishlistItem = null;
+    libraryView = 'owned';
+    page = 0;
+    const state = currentHistoryState();
+    history.replaceState(state, '', navigationUrl());
+    localStorage.setItem(BOOT_VISITED_KEY, 'true');
+    void queueBootStart();
+  }
+
+  async function copyItemLink(item: MediaItem) {
+    const transitionId = navigationTransitionId;
+    const isCurrentItem = () => transitionId === navigationTransitionId
+      && stage === 'details' && detailItem?.id === item.id && !detailIsWishlist;
+    shareLinkMessage = '';
+    let url: URL;
+    try {
+      const response = await fetch(apiPath(`/api/media/${item.id}/share-link`), { method: 'POST' });
+      if (!response.ok) throw new Error(`Could not create item link (${response.status}).`);
+      const data: unknown = await response.json();
+      if (!data || typeof data !== 'object' || !('token' in data)
+        || typeof data.token !== 'string' || !/^[a-f0-9]{32}$/.test(data.token)) {
+        throw new Error('The server returned an invalid item link.');
+      }
+      if (!isCurrentItem()) return;
+      url = new URL(window.location.pathname, window.location.origin);
+      url.searchParams.set('item', data.token);
+      const address = new URL(window.location.href);
+      address.searchParams.set('item', data.token);
+      history.replaceState(currentHistoryState(), '', address);
+    } catch (error) {
+      console.error('Could not create item link:', error);
+      if (isCurrentItem()) shareLinkMessage = 'Could not create link. Try again.';
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(url.href);
+      if (isCurrentItem()) shareLinkMessage = 'Link copied.';
+    } catch (error) {
+      console.error('Could not copy item link:', error);
+      if (isCurrentItem()) shareLinkMessage = 'Could not copy. Use the address in your browser.';
+    }
+  }
+
   async function fadeBootAudio(duration: number) {
     const video = bootVideoRef;
     if (!video || video.paused) return;
@@ -5408,6 +5521,7 @@
     await sleep(reducedMotion ? 0 : ZOOM_TRANSITION_MS);
     if (transitionId !== navigationTransitionId) return;
 
+    if (stage === 'library') cancelMediaLoad();
     stage = 'boot';
     category = null;
     selectedConsole = null;
@@ -5424,7 +5538,7 @@
     clearBootHardFailTimer();
 
     const newState: HistoryState = { stage: 'boot', category: null, console: null, itemId: null, page: 0 };
-    history.pushState(newState, '');
+    history.pushState(newState, '', navigationUrl());
 
     await tick();
     if (transitionId !== navigationTransitionId) return;
@@ -5458,16 +5572,18 @@
     await sleep(half);
     if (transitionId !== navigationTransitionId) return;
 
+    if (stage === 'library' && next.stage !== 'library' && next.stage !== 'details') cancelMediaLoad();
     if (options.replace) {
-      history.replaceState(next, '');
+      history.replaceState(next, '', navigationUrl());
     } else {
-      history.pushState(next, '');
+      history.pushState(next, '', navigationUrl());
     }
 
     stage = next.stage;
     category = next.category;
     selectedConsole = next.console;
-    selectedItem = next.itemId ? allMedia.find((item) => item.id === next.itemId) ?? null : null;
+    selectedItem = next.itemId ? allMedia.find((item) => item.id === next.itemId)
+      ?? media.find((item) => item.id === next.itemId) ?? null : null;
     pageDirection = 0;
     page = next.page;
     bootTextVisible = stage !== 'boot';
@@ -5492,23 +5608,60 @@
     launchItemId = null;
   }
 
+  async function loadCollectionOverview() {
+    const requestId = ++overviewLoadRequestId;
+    overviewLoadAbort?.abort();
+    const controller = new AbortController();
+    overviewLoadAbort = controller;
+    overviewLoadState = 'loading';
+    try {
+      const response = await fetch(apiPath('/api/collection/overview'), { signal: controller.signal });
+      if (!response.ok) throw new Error(`Collection overview request failed (${response.status}).`);
+      const data: unknown = await response.json();
+      if (!isCollectionOverview(data)) throw new Error('Invalid collection overview.');
+      if (requestId !== overviewLoadRequestId) return;
+      collectionOverview = data;
+      overviewLoadState = 'ready';
+    } catch (error) {
+      if (requestId !== overviewLoadRequestId) return;
+      console.error('Could not load collection overview:', error);
+      overviewLoadState = 'error';
+    } finally {
+      if (requestId === overviewLoadRequestId) overviewLoadAbort = null;
+    }
+  }
+
   async function loadAllMedia() {
+    void loadCollectionOverview();
     const requestId = ++allMediaLoadRequestId;
+    allMediaLoadAbort?.abort();
+    const controller = new AbortController();
+    allMediaLoadAbort = controller;
     allMediaLoadState = 'loading';
     try {
-      const data = await fetchCollection(new URLSearchParams(), () => requestId === allMediaLoadRequestId, apiPath);
+      const data = await fetchCollection(new URLSearchParams(), () => requestId === allMediaLoadRequestId, apiPath, controller.signal);
       if (!data || requestId !== allMediaLoadRequestId) return;
       allMedia = applyLocalStarRatingOverrides(mediaWithArtworkUrls(data, apiPath));
       allMediaLoadState = 'ready';
     } catch (error) {
       if (requestId !== allMediaLoadRequestId) return;
-      console.error('Could not load collection overview:', error);
+      console.error('Could not load collection management data:', error);
       allMediaLoadState = 'error';
+    } finally {
+      if (requestId === allMediaLoadRequestId) allMediaLoadAbort = null;
     }
   }
 
+  function cancelMediaLoad() {
+    mediaLoadRequestId += 1;
+    mediaLoadAbort?.abort();
+    mediaLoadAbort = null;
+    libraryLoading = false;
+  }
+
   async function loadMedia(nextCategory: Category | null = category, nextConsole: string | null = selectedConsole, resetPage = true) {
-    const requestId = ++mediaLoadRequestId;
+    cancelMediaLoad();
+    const requestId = mediaLoadRequestId;
     libraryLoadError = '';
 
     if (!nextCategory) {
@@ -5546,8 +5699,10 @@
       params.set('platform', nextConsole);
     }
 
+    const controller = new AbortController();
+    mediaLoadAbort = controller;
     try {
-      const data = await fetchCollection(params, () => requestId === mediaLoadRequestId, apiPath);
+      const data = await fetchCollection(params, () => requestId === mediaLoadRequestId, apiPath, controller.signal);
       if (!data || requestId !== mediaLoadRequestId) return;
 
       media = applyLocalStarRatingOverrides(mediaWithArtworkUrls(data, apiPath));
@@ -5566,6 +5721,8 @@
       console.error('Could not load library:', error);
       libraryLoading = false;
       libraryLoadError = 'Could not load your library. Check your connection and try again.';
+    } finally {
+      if (requestId === mediaLoadRequestId) mediaLoadAbort = null;
     }
   }
 
@@ -5829,6 +5986,7 @@
     detailsSpinPaused = false;
     detailsDragActive = false;
     detailPriceExpanded = false;
+    shareLinkMessage = '';
     selectedWishlistItem = isWishlistMediaItem(item) ? item : null;
     selectedItem = item;
     launchItemId = item.id;
@@ -6501,6 +6659,7 @@
     adminMode = 'hub';
     adminContextItem = null;
     adminOpen = !adminOpen;
+    if (adminOpen && adminToken) void loadPriceJobs();
   }
 
   function openAdminMode(mode: 'systems' | 'library', tab?: AdminLibraryTab, contextItem?: MediaItem) {
@@ -6537,6 +6696,7 @@
       adminEditingId = null;
       adminError = '';
       adminMessage = '';
+      if (adminToken) void loadPriceJobs();
     }
 
   function startEditItem(item: MediaItem) {
@@ -6604,6 +6764,7 @@
       localStorage.setItem('ps2-admin-token', adminToken);
       adminPassword = '';
       adminMessage = 'Admin mode enabled.';
+      void loadPriceJobs();
       void syncGameWishlistToServer();
       requestLocalWishlistSync('console');
       requestLocalWishlistSync('music');
@@ -6621,38 +6782,61 @@
   }
 
   async function loadPriceJobs() {
+    const token = adminToken;
+    const requestId = ++priceJobsRequestId;
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 10000);
     priceJobsBusy = true;
     priceJobsError = '';
     try {
-      const response = await fetch(apiPath('/api/admin/price-jobs'), {
-        headers: { Authorization: `Bearer ${adminToken}` },
+      const response = await fetch(apiPath('/api/admin/price-job-status'), {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: controller.signal,
       });
       if (!response.ok) throw new Error(`Request failed (${response.status}).`);
-      priceJobs = await response.json() as PriceJob[];
+      const data: unknown = await response.json();
+      if (!data || typeof data !== 'object' || !('worker' in data)
+        || (data.worker !== 'disabled' && data.worker !== 'running' && data.worker !== 'stopped')
+        || !('jobs' in data) || !Array.isArray(data.jobs) || !data.jobs.every(isPriceJob)
+        || new Set(data.jobs.map((job: PriceJob) => job.item_id)).size !== data.jobs.length) {
+        throw new Error('Invalid price job status response.');
+      }
+      if (requestId !== priceJobsRequestId || token !== adminToken) return;
+      priceWorkerState = data.worker;
+      priceJobs = data.jobs;
       priceJobsLoaded = true;
     } catch (error) {
+      if (requestId !== priceJobsRequestId || token !== adminToken) return;
       console.error('Could not load price jobs:', error);
+      priceJobs = [];
+      priceWorkerState = null;
+      priceJobsLoaded = false;
       priceJobsError = 'Could not load price jobs. Check your connection and admin session, then retry.';
     } finally {
-      priceJobsBusy = false;
+      window.clearTimeout(timeoutId);
+      if (requestId === priceJobsRequestId) priceJobsBusy = false;
     }
   }
 
   async function retryPriceJob(itemId: number) {
+    const token = adminToken;
+    const requestId = ++priceJobsRequestId;
     priceJobsBusy = true;
     priceJobsError = '';
     try {
       const response = await fetch(apiPath(`/api/admin/price-jobs/${itemId}/retry`), {
         method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}` },
+        headers: { Authorization: `Bearer ${token}` },
       });
       if (!response.ok) throw new Error(`Retry failed (${response.status}).`);
-      await loadPriceJobs();
+      if (requestId === priceJobsRequestId && token === adminToken) await loadPriceJobs();
     } catch (error) {
       console.error('Could not retry price job:', error);
-      priceJobsError = 'Could not retry the price job. Refresh the list and try again.';
+      if (requestId === priceJobsRequestId && token === adminToken) {
+        priceJobsError = 'Could not retry the price job. Refresh the list and try again.';
+      }
     } finally {
-      priceJobsBusy = false;
+      if (requestId === priceJobsRequestId) priceJobsBusy = false;
     }
   }
 
@@ -6666,6 +6850,12 @@
       // ignore
     }
     adminToken = '';
+    priceJobsRequestId += 1;
+    priceJobs = [];
+    priceJobsLoaded = false;
+    priceJobsBusy = false;
+    priceJobsError = '';
+    priceWorkerState = null;
     localStorage.removeItem('ps2-admin-token');
     adminOpen = false;
     adminMessage = '';
@@ -6898,7 +7088,7 @@
   }
 
   onMount(() => {
-    localStorage.setItem(BOOT_VISITED_KEY, 'true');
+    if (initialSharedItem.kind === 'none') localStorage.setItem(BOOT_VISITED_KEY, 'true');
     const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
     const updateMotion = () => {
       reducedMotion = motionQuery.matches;
@@ -6930,14 +7120,22 @@
     };
     window.addEventListener('online', retryLocalWishlistSync);
     const localWishlistRetryTimer = window.setInterval(retryLocalWishlistSync, 30000);
-    void queueBootStart();
+    if (initialSharedItem.kind === 'item') void loadSharedItem(initialSharedItem.token);
+    else if (initialSharedItem.kind === 'none') void queueBootStart();
 
-    void loadAllMedia();
+    if (savedToken) void loadAllMedia();
+    else void loadCollectionOverview();
     void loadSystemsFromAPI();
     void loadGameWishlistFromServer().then(() => syncGameWishlistToServer());
 
     return () => {
       navigationTransitionId += 1;
+      overviewLoadRequestId += 1;
+      allMediaLoadRequestId += 1;
+      overviewLoadAbort?.abort();
+      allMediaLoadAbort?.abort();
+      cancelMediaLoad();
+      cancelSharedItemLoad();
       motionQuery.removeEventListener('change', updateMotion);
       window.removeEventListener('popstate', handlePopState);
       window.removeEventListener('keydown', handleGlobalBootKeydown);
@@ -6966,21 +7164,9 @@
 
   function handlePopState(event: PopStateEvent) {
     const state = event.state as HistoryState | null;
-    if (!state) return;
-
+    if (stage === 'library' && state?.stage !== 'library' && state?.stage !== 'details') cancelMediaLoad();
     navigationTransitionId += 1;
-    const previousStage = stage;
-    const sameLibrary = stage === 'library' && state.stage === 'library'
-      && category === state.category && selectedConsole === state.console;
-    pageDirection = sameLibrary ? Math.sign(state.page - page) : 0;
-    stage = state.stage;
-    category = state.category;
-    selectedConsole = state.console;
-    selectedItem = state.itemId ? allMedia.find((item) => item.id === state.itemId) ?? null : null;
-    selectedWishlistItem = null;
-    selectedWishlistConsole = null;
-    page = state.page;
-
+    cancelSharedItemLoad();
     transitionOverlay = false;
     transitionOpacity = 0;
     isTransitioning = false;
@@ -6988,6 +7174,34 @@
     transitionToBlack = false;
     launchConsoleName = null;
     launchItemId = null;
+    const shared = readSharedItemLink();
+    if (shared.kind === 'invalid') {
+      sharedItemRetryToken = null;
+      sharedItemError = 'This item link is invalid.';
+      return;
+    }
+    if (shared.kind === 'item') {
+      void loadSharedItem(shared.token, state?.page ?? 0);
+      return;
+    } else if (!state) {
+      leaveSharedItem();
+      return;
+    }
+    if (!state) return;
+
+    const previousStage = stage;
+    const sameLibrary = stage === 'library' && state.stage === 'library'
+      && category === state.category && selectedConsole === state.console;
+    pageDirection = sameLibrary ? Math.sign(state.page - page) : 0;
+    stage = state.stage;
+    category = state.category;
+    selectedConsole = state.console;
+    selectedItem = state.itemId ? allMedia.find((item) => item.id === state.itemId)
+      ?? media.find((item) => item.id === state.itemId) ?? null : null;
+    selectedWishlistItem = null;
+    selectedWishlistConsole = null;
+    page = state.page;
+
     bootTextVisible = stage !== 'boot';
 
     if (stage === 'library' && !sameLibrary) {
@@ -7388,7 +7602,19 @@
 
 <svelte:window bind:innerWidth={viewportWidth} />
 
-{#if stage === 'boot'}
+{#if sharedItemLoading || sharedItemError}
+  <main class="shared-item-screen">
+    {#if sharedItemLoading}
+      <p role="status">Loading shared item...</p>
+    {:else}
+      <p role="alert">{sharedItemError}</p>
+      {#if sharedItemRetryToken !== null}
+        <button type="button" class="library-retry" on:click={() => sharedItemRetryToken !== null && loadSharedItem(sharedItemRetryToken)}>Retry</button>
+      {/if}
+      <button type="button" class="library-retry" on:click={leaveSharedItem}>Go to menu</button>
+    {/if}
+  </main>
+{:else if stage === 'boot'}
   <div
     class="boot-screen"
     transition:fade={{ duration: reducedMotion ? 0 : 280, easing: cubicOut }}
@@ -7595,8 +7821,8 @@
                 </svg>
               </span>
             </button>
-            {#if libraryView === 'owned' && allMediaLoadState === 'error'}
-              <button type="button" class="console-retry" aria-label="Retry collection overview" on:click={loadAllMedia}>Retry</button>
+            {#if libraryView === 'owned' && overviewLoadState === 'error'}
+              <button type="button" class="console-retry" aria-label="Retry collection overview" on:click={loadCollectionOverview}>Retry</button>
             {/if}
             <span class="toolbar-divider" aria-hidden="true">|</span>
             <button
@@ -8365,6 +8591,10 @@
 
           <div class="details-actions">
             <div class="details-actions-right">
+              {#if !detailIsWishlist}
+                <button type="button" class="details-save-rating" on:click={() => copyItemLink(detailItem)}>Copy link</button>
+                {#if shareLinkMessage}<span class="details-rating-message" role="status">{shareLinkMessage}</span>{/if}
+              {/if}
               {#if detailRatingDirty}
                 <button
                   type="button"
@@ -8669,6 +8899,17 @@
             <p class="admin-status">{adminMessage}</p>
           {/if}
         </div>
+      {:else if adminMode !== 'hub' && allMediaLoadState !== 'ready'}
+        <div class="admin-header">
+          <h2 id="admin-title">Collection Management</h2>
+          <button type="button" class="popup-close" aria-label="Close admin panel" on:click={() => (adminOpen = false)}>×</button>
+        </div>
+        {#if allMediaLoadState === 'loading'}
+          <p role="status">Loading collection management data...</p>
+        {:else}
+          <p class="admin-error" role="alert">Could not load collection management data.</p>
+          <button type="button" on:click={loadAllMedia}>Retry collection data</button>
+        {/if}
       {:else}
         {#if adminMode === 'hub'}
           <!-- ADMIN HUB VIEW -->
@@ -8677,18 +8918,25 @@
             <button type="button" class="popup-close" aria-label="Close admin panel" on:click={() => (adminOpen = false)}>×</button>
           </div>
           
+          {#if allMediaLoadState === 'loading'}
+            <p role="status">Loading collection management data...</p>
+          {:else if allMediaLoadState === 'error'}
+            <p class="admin-error" role="alert">Could not load collection management data.</p>
+            <button type="button" on:click={loadAllMedia}>Retry collection data</button>
+          {/if}
           <div class="admin-hub-options">
-            <button type="button" class="admin-hub-card" on:click={() => openAdminMode('systems')}>
+            <button type="button" class="admin-hub-card" disabled={allMediaLoadState !== 'ready'} on:click={() => openAdminMode('systems')}>
               <h3>System Manager</h3>
               <p>Manage game consoles and gaming systems</p>
             </button>
-            <button type="button" class="admin-hub-card" on:click={() => openAdminMode('library', 'games')}>
+            <button type="button" class="admin-hub-card" disabled={allMediaLoadState !== 'ready'} on:click={() => openAdminMode('library', 'games')}>
               <h3>Library Manager</h3>
               <p>Manage games and music in your collection</p>
             </button>
             <button
               type="button"
               class="admin-hub-card"
+              disabled={allMediaLoadState !== 'ready'}
               on:click={() => {
                 wishlistAdminSection = 'console';
                 adminListPage = 0;
@@ -8699,19 +8947,31 @@
               <h3>Wish List Manager</h3>
               <p>Manage console, game, and music wish lists</p>
             </button>
-            <button type="button" class="admin-hub-card" on:click={openFetchToolsPopup}>
+            <button type="button" class="admin-hub-card" disabled={allMediaLoadState !== 'ready'} on:click={openFetchToolsPopup}>
               <h3>Fetch Tools</h3>
               <p>Run art/details fetch jobs for libraries and wish lists with progress and error tracking.</p>
             </button>
           </div>
 
+          {#if priceJobsError}
+            <p class="admin-error" role="alert">{priceJobsError}</p>
+          {:else if priceJobsBusy}
+            <p role="status">Checking price jobs...</p>
+          {:else if priceJobsLoaded && (priceWorkerState !== 'running' || priceJobsNeedingAttention > 0)}
+            <p class="admin-error" role="status">
+              {#if priceWorkerState === 'disabled'}Price enrichment is disabled. Queued jobs will not run. {/if}
+              {#if priceWorkerState === 'stopped'}The price enrichment worker is not running. {/if}
+              {#if priceJobsNeedingAttention > 0}{priceJobsNeedingAttention} price job{priceJobsNeedingAttention === 1 ? ' needs' : 's need'} attention.{/if}
+              Open price enrichment jobs for details.
+            </p>
+          {/if}
           <details>
             <summary>Price enrichment jobs</summary>
-            <p>New items are saved immediately; pricing is fetched separately.</p>
+            <p>New items are saved immediately; pricing is fetched separately. Status is checked when opening the hub; refresh for updates.</p>
             <button type="button" disabled={priceJobsBusy} on:click={loadPriceJobs}>Refresh job status</button>
-            {#if priceJobsError}<p class="admin-error" role="alert">{priceJobsError}</p>{/if}
-            {#if priceJobsLoaded && priceJobs.length === 0}<p>No pending or failed price jobs.</p>{/if}
-            {#if priceJobs.length}
+            {#if !priceJobsBusy && priceJobsLoaded && priceWorkerState === 'running'}<p>Price worker thread is running. This does not guarantee job progress.</p>{/if}
+            {#if !priceJobsBusy && priceJobsLoaded && priceJobs.length === 0}<p>No pending or failed price jobs.</p>{/if}
+            {#if !priceJobsBusy && priceJobs.length}
               <ul>
                 {#each priceJobs as job (job.item_id)}
                   <li>

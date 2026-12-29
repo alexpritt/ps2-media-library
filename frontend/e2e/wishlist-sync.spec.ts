@@ -171,10 +171,10 @@ for (const kind of ['games', 'music'] as const) {
     await page.route(`**/api/pricing/${kind === 'games' ? 'game' : 'music'}-data`, route =>
       route.fulfill({ json: { price_data_json: price } }));
 
-    const mediaLoaded = page.waitForResponse('**/api/media');
+    const overviewLoaded = page.waitForResponse('**/api/collection/overview');
     const wishlistLoaded = page.waitForResponse('**/api/wishlist/games');
     await page.goto('/');
-    await Promise.all([mediaLoaded, wishlistLoaded]);
+    await Promise.all([overviewLoaded, wishlistLoaded]);
     await page.locator('.boot-screen').press('Space');
     await page.getByRole('button', { name: 'Games', exact: true }).click();
     await page.locator('.admin-launch').click();
@@ -210,10 +210,10 @@ for (const kind of ['games', 'music'] as const) {
     });
 
     try {
-      const mediaLoaded = page.waitForResponse('**/api/media');
+      const overviewLoaded = page.waitForResponse('**/api/collection/overview');
       const wishlistLoaded = page.waitForResponse('**/api/wishlist/games');
       await page.goto('/');
-      await Promise.all([mediaLoaded, wishlistLoaded]);
+      await Promise.all([overviewLoaded, wishlistLoaded]);
       await page.locator('.boot-screen').press('Space');
       await page.getByRole('button', { name: 'Games', exact: true }).click();
       await page.locator('.admin-launch').click();
@@ -248,9 +248,9 @@ test('fetch tools report a stopped wish-list job when the session expires', asyn
   await page.route('**/api/media', route => route.fulfill({ json: [] }));
   await page.route('**/api/pricing/music-data', route => route.fulfill({ status: 401 }));
 
-  const mediaLoaded = page.waitForResponse('**/api/media');
+  const overviewLoaded = page.waitForResponse('**/api/collection/overview');
   await page.goto('/');
-  await mediaLoaded;
+  await overviewLoaded;
   await page.locator('.boot-screen').press('Space');
   await page.getByRole('button', { name: 'Games', exact: true }).click();
   await page.locator('.admin-launch').click();
@@ -271,9 +271,9 @@ test('fetch tools report invalid wish-list responses instead of claiming no upda
   await page.route('**/api/media', route => route.fulfill({ json: [] }));
   await page.route('**/api/pricing/music-data', route => route.fulfill({ status: 200, body: 'not JSON' }));
 
-  const mediaLoaded = page.waitForResponse('**/api/media');
+  const overviewLoaded = page.waitForResponse('**/api/collection/overview');
   await page.goto('/');
-  await mediaLoaded;
+  await overviewLoaded;
   await page.locator('.boot-screen').press('Space');
   await page.getByRole('button', { name: 'Games', exact: true }).click();
   await page.locator('.admin-launch').click();
@@ -341,9 +341,9 @@ for (const action of ['cancel', 'close'] as const) {
     });
 
     try {
-      const mediaLoaded = page.waitForResponse('**/api/media');
+      const overviewLoaded = page.waitForResponse('**/api/collection/overview');
       await page.goto('/');
-      await mediaLoaded;
+      await overviewLoaded;
       await page.locator('.boot-screen').press('Space');
       await page.getByRole('button', { name: 'Games', exact: true }).click();
       await page.locator('.admin-launch').click();

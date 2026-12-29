@@ -1,0 +1,33 @@
+name: Availability
+
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  availability:
+    if: github.repository == 'alexpritt/ps2-media-library'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: api
+            url: https://ps2-media-library-api.fly.dev/api/health
+          - service: frontend
+            url: https://theavenoircollection.com/
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check public availability
+        env:
+          SERVICE: ${{ matrix.service }}
+          HEALTH_URL: ${{ matrix.url }}
+        run: python backend/check_service_health.py "$SERVICE" "$HEALTH_URL"

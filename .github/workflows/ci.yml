@@ -21,7 +21,8 @@ jobs:
       - name: Install backend dependencies
         run: |
           python -m venv .venv
-          .venv/bin/python -m pip install -r backend/requirements-dev.txt
+          .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r backend/requirements-dev.txt
+          .venv/bin/python -m pip check
       - name: Run backend tests
         run: .venv/bin/python -m pytest backend -q
       - name: Install frontend dependencies
@@ -53,7 +54,8 @@ jobs:
       - name: Install backend dependencies
         run: |
           python -m venv .venv
-          .venv/bin/python -m pip install -r backend/requirements-dev.txt
+          .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r backend/requirements-dev.txt
+          .venv/bin/python -m pip check
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci

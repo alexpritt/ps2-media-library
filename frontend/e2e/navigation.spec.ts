@@ -313,10 +313,10 @@ test('boot keyboard controls work while collection data is loading', async ({ pa
   });
 
   try {
-    const mediaResponse = page.waitForResponse('**/api/media');
+    const overviewResponse = page.waitForResponse('**/api/collection/overview');
     await page.goto('/', { waitUntil: 'domcontentloaded' });
     await expect.poll(() => systemsRequested).toBe(true);
-    await mediaResponse;
+    await overviewResponse;
     const boot = page.locator('.boot-screen');
     const video = page.locator('.boot-video');
     await expect(video).toHaveJSProperty('muted', true);
@@ -347,12 +347,12 @@ test('boot keyboard controls work while collection data is loading', async ({ pa
 test('boot remains usable when the backend is unavailable', async ({ page }) => {
   await page.route('**/api/**', route => route.abort());
   await page.route('**/ps2-intro*', () => {});
-  const mediaFailure = page.waitForEvent('requestfailed', {
-    predicate: request => request.url().endsWith('/api/media'),
+  const overviewFailure = page.waitForEvent('requestfailed', {
+    predicate: request => request.url().endsWith('/api/collection/overview'),
   });
 
   await page.goto('/', { waitUntil: 'domcontentloaded' });
-  await mediaFailure;
+  await overviewFailure;
   await page.keyboard.press('Space');
   await expect(page.getByRole('button', { name: 'Games', exact: true })).toBeVisible();
 });

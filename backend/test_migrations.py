@@ -21,7 +21,7 @@ def test_migrations_resume_after_failure_and_do_not_repeat(tmp_path):
                 main.run_schema_migrations()
                 main.run_schema_migrations()
             with engine.begin() as connection:
-                assert len(connection.execute(text("SELECT version FROM schema_migration")).fetchall()) == 14
+                assert len(connection.execute(text("SELECT version FROM schema_migration")).fetchall()) == 15
                 connection.execute(text("INSERT INTO schema_migration (version) VALUES (999)"))
             with pytest.raises(RuntimeError, match="newer application"):
                 main.run_schema_migrations()
@@ -52,5 +52,19 @@ def test_column_and_backfill_roll_back_together_on_failure(tmp_path):
             main.ensure_rating_column()
             with engine.connect() as connection:
                 assert connection.execute(text("SELECT rating FROM mediaitem")).scalar() == "RP"
+    finally:
+        engine.dispose()
+
+
+def test_previous_schema_version_refuses_share_link_database(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'share-migration.db'}")
+    try:
+        with patch.object(main, "engine", engine):
+            main.create_db_and_tables()
+            main.run_schema_migrations()
+            previous_migrations = main.schema_migrations()[:-1]
+            with patch.object(main, "schema_migrations", return_value=previous_migrations):
+                with pytest.raises(RuntimeError, match="newer application"):
+                    main.check_schema_compatibility()
     finally:
         engine.dispose()

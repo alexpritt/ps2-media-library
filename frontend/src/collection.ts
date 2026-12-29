@@ -3,6 +3,30 @@ import type { MediaItem } from './types';
 export type GameArtField = 'cover_image' | 'spine_image' | 'disc_image';
 type ApiPath = (path: string) => string;
 
+export type CollectionOverview = {
+  totalGames: number;
+  cibTotal: number;
+  platformCounts: { platform: string | null; count: number }[];
+};
+
+export function isCollectionOverview(value: unknown): value is CollectionOverview {
+  if (!value || typeof value !== 'object' || !('totalGames' in value) || typeof value.totalGames !== 'number'
+    || !Number.isSafeInteger(value.totalGames) || value.totalGames < 0
+    || !('cibTotal' in value) || typeof value.cibTotal !== 'number' || !Number.isFinite(value.cibTotal)
+    || !('platformCounts' in value) || !Array.isArray(value.platformCounts)) return false;
+  const seen = new Set<string | null>();
+  let total = 0;
+  for (const entry of value.platformCounts) {
+    if (!entry || typeof entry !== 'object' || !('platform' in entry)
+      || (entry.platform !== null && typeof entry.platform !== 'string')
+      || !('count' in entry) || typeof entry.count !== 'number'
+      || !Number.isSafeInteger(entry.count) || entry.count < 1 || seen.has(entry.platform)) return false;
+    seen.add(entry.platform);
+    total += entry.count;
+  }
+  return total === value.totalGames;
+}
+
 const mediaArtworkFields: GameArtField[] = ['cover_image', 'spine_image', 'disc_image'];
 
 function artworkReference(itemId: number, field: GameArtField) {
@@ -30,7 +54,7 @@ export function omitUnchangedArtwork(
   }
 }
 
-function isCollectionItem(value: unknown): value is MediaItem {
+export function isCollectionItem(value: unknown): value is MediaItem {
   if (!value || typeof value !== 'object') return false;
   const item = value as Record<string, unknown>;
   const nullableString = (entry: unknown) => entry === null || typeof entry === 'string';
@@ -48,6 +72,7 @@ export async function fetchCollection(
   params: URLSearchParams,
   isCurrent: () => boolean,
   apiPath: ApiPath,
+  signal: AbortSignal,
 ): Promise<MediaItem[] | null> {
   const items: MediaItem[] = [];
   let after: number | null = null;
@@ -61,6 +86,7 @@ export async function fetchCollection(
     const query = pageParams.toString();
     const response = await fetch(apiPath(`/api/media${query ? `?${query}` : ''}`), {
       headers: { Prefer: 'collection=paged, artwork=references' },
+      signal,
     });
     if (!response.ok) throw new Error(`Collection request failed (${response.status}).`);
     const data: unknown = await response.json();

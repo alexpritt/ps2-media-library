@@ -44,8 +44,10 @@ test.describe('admin auth', () => {
 
   test('shows failed price jobs and allows retry', async ({ page }) => {
     let retried = false;
-    await page.route('**/api/admin/price-jobs', route => route.fulfill({
-      json: [{ item_id: 7, status: retried ? 'queued' : 'failed', message: retried ? null : 'Provider unavailable.' }],
+    await page.route('**/api/admin/price-job-status', route => route.fulfill({
+      json: { worker: 'running', jobs: [
+        { item_id: 7, status: retried ? 'queued' : 'failed', message: retried ? null : 'Provider unavailable.' },
+      ] },
     }));
     await page.route('**/api/admin/price-jobs/7/retry', route => {
       retried = true;
@@ -55,11 +57,73 @@ test.describe('admin auth', () => {
     await page.locator('.admin-launch').click();
     await page.locator('#admin-password').fill('test-admin-password');
     await page.getByRole('button', { name: 'Log In' }).click();
-    await page.getByText('Price enrichment jobs').click();
-    await page.getByRole('button', { name: 'Refresh job status' }).click();
+    await expect(page.getByRole('status').filter({ hasText: '1 price job needs attention' })).toBeVisible();
+    await page.getByText('Price enrichment jobs', { exact: true }).click();
     await expect(page.getByText('Provider unavailable.', { exact: false })).toBeVisible();
     await page.getByRole('button', { name: 'Retry item 7' }).click();
     await expect(page.getByText('Item 7: queued')).toBeVisible();
+    await expect(page.getByText('1 price job needs attention')).toHaveCount(0);
+  });
+
+  test('warns when the price worker is disabled and reports status failures', async ({ page }) => {
+    let response: 'disabled' | 'stopped' | 'invalid' | 'unavailable' = 'disabled';
+    await page.route('**/api/admin/price-job-status', route => response === 'unavailable'
+      ? route.fulfill({ status: 503 })
+      : route.fulfill({ json: { worker: response, jobs: [] } }));
+    await skipBootToConsole(page);
+    await page.locator('.admin-launch').click();
+    await page.locator('#admin-password').fill('test-admin-password');
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Price enrichment is disabled' })).toBeVisible();
+    await page.getByText('Price enrichment jobs', { exact: true }).click();
+    response = 'unavailable';
+    await page.getByRole('button', { name: 'Refresh job status' }).click();
+    await expect(page.getByRole('alert')).toContainText('Could not load price jobs');
+    await expect(page.getByText('No pending or failed price jobs.')).toHaveCount(0);
+    response = 'disabled';
+    await page.getByRole('button', { name: 'Refresh job status' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Price enrichment is disabled' })).toBeVisible();
+    response = 'stopped';
+    await page.getByRole('button', { name: 'Refresh job status' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'worker is not running' })).toBeVisible();
+    response = 'invalid';
+    await page.getByRole('button', { name: 'Refresh job status' }).click();
+    await expect(page.getByRole('alert')).toContainText('Could not load price jobs');
+    await expect(page.getByText('No pending or failed price jobs.')).toHaveCount(0);
+  });
+
+  test('a late status response cannot replace a newer hub check', async ({ page }) => {
+    let release = () => {};
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let requests = 0;
+    await page.route('**/api/admin/price-job-status', async route => {
+      requests += 1;
+      if (requests === 1) {
+        await gate;
+        await route.fulfill({ json: { worker: 'stopped', jobs: [] } });
+      } else {
+        await route.fulfill({ json: { worker: 'running', jobs: [] } });
+      }
+    });
+    try {
+      await skipBootToConsole(page);
+      await page.locator('.admin-launch').click();
+      await page.locator('#admin-password').fill('test-admin-password');
+      await page.getByRole('button', { name: 'Log In' }).click();
+      await expect.poll(() => requests).toBe(1);
+      await page.getByRole('dialog', { name: 'Admin Hub' }).getByRole('button', { name: 'Close admin panel' }).click();
+      await page.locator('.admin-launch').click();
+      await expect.poll(() => requests).toBe(2);
+      await page.getByText('Price enrichment jobs', { exact: true }).click();
+      await expect(page.getByText('Price worker thread is running.', { exact: false })).toBeVisible();
+      const lateResponse = page.waitForResponse('**/api/admin/price-job-status');
+      release();
+      await lateResponse;
+      await expect(page.getByText('Price worker thread is running.', { exact: false })).toBeVisible();
+      await expect(page.getByText('The price enrichment worker is not running.', { exact: false })).toHaveCount(0);
+    } finally {
+      release();
+    }
   });
 
   test('Escape closes Fetch Tools without closing the admin hub', async ({ page }) => {

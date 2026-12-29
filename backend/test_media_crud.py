@@ -1,10 +1,12 @@
 import unittest
 import base64
+import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest.mock import patch
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session, create_engine, select
 
@@ -77,6 +79,232 @@ def test_paged_collection_filters_and_bounds_concurrent_inserts(tmp_path):
             assert empty.json() == {
                 "items": [], "nextAfter": None, "throughId": None,
             }
+    finally:
+        engine.dispose()
+
+
+def test_collection_overview_counts_games_and_matches_price_rules_without_metadata(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'overview.db'}")
+    try:
+        with patch.object(main, "engine", engine), patch.object(
+            main, "start_pricing_refresh_scheduler"
+        ), TestClient(main.app) as client:
+            with Session(engine) as session:
+                prices = [
+                    ('{"average":{"cib":{"value":15.5}}}', "PlayStation 2"),
+                    ('{"average":{"cib":{"value":-2}}}', "PlayStation 2"),
+                    ('{"average":{"cib":{"value":true}}}', None),
+                    ('{"average":{"cib":{"value":"12"}}}', None),
+                    ('{"average":{"cib":{"value":1e999}}}', "Other"),
+                    ('{"average":{"cib":{"value":5}},"invalid":NaN}', "Other"),
+                    ("{broken", "Other"),
+                ]
+                session.add_all([
+                    main.MediaItem(
+                        title=f"Game {index}", category="Games", platform=platform, genre="Action",
+                        price_data_json=price, notes="n" * 10000, cover_image="data:image/png;base64," + "A" * 10000,
+                    )
+                    for index, (price, platform) in enumerate(prices)
+                ])
+                session.add(main.MediaItem(
+                    title="Album", category="Music", genre="Rock",
+                    price_data_json='{"average":{"cib":{"value":100}}}',
+                ))
+                session.commit()
+            response = client.get("/api/collection/overview")
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "no-store"
+            assert len(response.content) < 400
+            assert response.json() == {
+                "totalGames": 7,
+                "cibTotal": 13.5,
+                "platformCounts": [
+                    {"platform": "PlayStation 2", "count": 2},
+                    {"platform": None, "count": 2},
+                    {"platform": "Other", "count": 3},
+                ],
+            }
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(("raw_price", "category", "expected"), [
+    (None, "Games", 0),
+    ("{broken", "Games", 0),
+    ('{"average":{"cib":{"value":15.5}}}', "Games", 15.5),
+    ('{"average":{"standard":{"value":-4.25}}}', "Music", -4.25),
+    ('{"average":{"cib":{"value":true}}}', "Games", 0),
+    ('{"average":{"cib":{"value":"12"}}}', "Games", 0),
+    ('{"average":{"cib":{"value":1e999}}}', "Games", 0),
+    ('{"average":{"cib":{"value":5}},"other":NaN}', "Games", 0),
+    ('{"average":{"cib":{"value":9007199254740993}}}', "Games", 9007199254740992.0),
+])
+def test_collection_price_index_uses_browser_number_rules(raw_price, category, expected):
+    assert main.collection.parse_collection_price(raw_price, category) == expected
+
+
+def test_collection_index_and_requested_page_preserve_search_data_without_bulk_details(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'collection-index.db'}")
+    try:
+        with patch.object(main, "engine", engine), patch.object(
+            main, "start_pricing_refresh_scheduler"
+        ), TestClient(main.app) as client:
+            with Session(engine) as session:
+                session.add_all([
+                    main.MediaItem(
+                        id=1, title="First Game", category="Games", platform="PlayStation 2", genre="Action",
+                        genres="Action, Adventure", publisher="Publisher", artist="Artist", rating="T",
+                        cooperative="Yes", release_date="2005-04-03", year_released=2005, players=2,
+                        star_rating=4, notes="searchable note", tags="favorite", format="Disc",
+                        cover_image="data:image/png;base64," + "A" * 10000,
+                        price_data_json=json.dumps({"average": {"cib": {"value": 15.5}}, "extra": "p" * 10000}),
+                    ),
+                    main.MediaItem(
+                        id=2, title="Second Game", category="Games", platform="PlayStation 2", genre="Action",
+                        spine_image="https://example.com/spine.png",
+                        price_data_json='{"average":{"cib":{"value":"12"}}}',
+                    ),
+                    main.MediaItem(
+                        id=3, title="Other Platform", category="Games", platform="Other", genre="Action",
+                        price_data_json='{"average":{"cib":{"value":true}}}',
+                    ),
+                    main.MediaItem(
+                        id=4, title="Album", category="Music", genre="Rock",
+                        price_data_json='{"average":{"standard":{"value":-2},"cib":{"value":100}}}',
+                    ),
+                ])
+                session.commit()
+
+            index = client.get("/api/collection/index", params={"category": "Games", "platform": "PlayStation 2"})
+            assert index.status_code == 200
+            assert index.headers["cache-control"] == "no-store"
+            assert len(index.content) < 2000
+            first, second = index.json()
+            assert first == {
+                "id": 1, "title": "First Game", "category": "Games", "platform": "PlayStation 2",
+                "genre": "Action", "genres": "Action, Adventure", "publisher": "Publisher", "artist": "Artist",
+                "rating": "T", "cooperative": "Yes", "release_date": "2005-04-03", "year_released": 2005,
+                "players": 2, "star_rating": 4, "notes": "searchable note", "tags": "favorite", "priceValue": 15.5,
+            }
+            assert second["id"] == 2 and second["priceValue"] == 0
+            assert client.get("/api/collection/index", params={"category": "Music"}).json()[0]["priceValue"] == -2
+            assert client.get("/api/collection/index", params={"category": "Games", "platform": "missing"}).json() == []
+            assert client.get("/api/collection/index", params={"category": "invalid"}).status_code == 422
+
+            page = client.get("/api/collection/page", params=[("ids", 2), ("ids", 1)])
+            assert page.status_code == 200
+            assert page.headers["cache-control"] == "no-store"
+            items = page.json()
+            assert [item["id"] for item in items] == [2, 1]
+            assert items[0]["spine_image"] == "https://example.com/spine.png"
+            assert items[1]["cover_image"] == "/api/media/1/artwork/cover_image"
+            assert items[1]["format"] == "Disc"
+            assert len(items[1]["price_data_json"]) > 10000
+            assert "A" * 10000 not in page.text
+
+            for params in (
+                [],
+                [("ids", "bad")],
+                [("ids", 0)],
+                [("ids", 1), ("ids", 1)],
+                [("ids", 9007199254740992)],
+                [("ids", item_id) for item_id in range(1, 102)],
+            ):
+                assert client.get("/api/collection/page", params=params).status_code == 422
+            with Session(engine) as session:
+                session.delete(session.get(main.MediaItem, 2))
+                session.commit()
+            missing = client.get("/api/collection/page", params=[("ids", 1), ("ids", 2)])
+            assert missing.status_code == 404
+            assert missing.headers["cache-control"] == "no-store"
+    finally:
+        engine.dispose()
+
+
+def test_share_links_survive_concurrent_creation_but_not_id_reuse(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'share.db'}")
+    try:
+        with patch.object(main, "engine", engine), patch.object(
+            main, "start_pricing_refresh_scheduler"
+        ), TestClient(main.app) as client:
+            login = client.post("/api/admin/login", json={"password": main.ADMIN_PASSWORD})
+            headers = {"Authorization": f"Bearer {login.json()['token']}"}
+            payload = {"title": "Original", "category": "Games", "genre": "Action", "price_data_json": "{}"}
+            item = client.post("/api/media", json=payload, headers=headers).json()
+            item_id = item["id"]
+            barrier = Barrier(4)
+
+            def share():
+                barrier.wait(timeout=10)
+                return client.post(f"/api/media/{item_id}/share-link")
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                responses = list(pool.map(lambda _: share(), range(4)))
+            assert all(response.status_code == 200 for response in responses)
+            tokens = {response.json()["token"] for response in responses}
+            assert len(tokens) == 1
+            token = tokens.pop()
+            shared = client.get(f"/api/shared-media/{token}")
+            assert shared.json()["title"] == "Original"
+            assert shared.headers["cache-control"] == "no-store"
+            assert client.get("/api/shared-media/not-a-token").status_code == 404
+            assert client.post("/api/media/999999999/share-link").status_code == 404
+
+            assert client.put(
+                f"/api/media/{item_id}", json={**payload, "id": item_id + 1}, headers=headers
+            ).status_code == 422
+            with patch.object(main.Session, "commit", side_effect=RuntimeError("simulated failure")):
+                with pytest.raises(RuntimeError, match="simulated failure"):
+                    client.delete(f"/api/media/{item_id}", headers=headers)
+            assert client.get(f"/api/shared-media/{token}").json()["title"] == "Original"
+
+            assert client.delete(f"/api/media/{item_id}", headers=headers).status_code == 200
+            replacement = client.post(
+                "/api/media", json={**payload, "id": item_id, "title": "Replacement"}, headers=headers
+            )
+            assert replacement.status_code == 200
+            assert replacement.json()["id"] == item_id
+            missing = client.get(f"/api/shared-media/{token}")
+            assert missing.status_code == 404
+            assert missing.headers["cache-control"] == "no-store"
+            new_token = client.post(f"/api/media/{item_id}/share-link").json()["token"]
+            assert new_token != token
+            assert client.get(f"/api/shared-media/{new_token}").json()["title"] == "Replacement"
+    finally:
+        engine.dispose()
+
+
+def test_share_creation_racing_with_deletion_leaves_no_link(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'share-race.db'}")
+    try:
+        with patch.object(main, "engine", engine), patch.object(
+            main, "start_pricing_refresh_scheduler"
+        ), TestClient(main.app) as client:
+            login = client.post("/api/admin/login", json={"password": main.ADMIN_PASSWORD})
+            headers = {"Authorization": f"Bearer {login.json()['token']}"}
+            item = client.post("/api/media", headers=headers, json={
+                "title": "Race", "category": "Games", "genre": "Action", "price_data_json": "{}",
+            }).json()
+            barrier = Barrier(2)
+
+            def share():
+                barrier.wait(timeout=10)
+                return client.post(f"/api/media/{item['id']}/share-link")
+
+            def delete():
+                barrier.wait(timeout=10)
+                return client.delete(f"/api/media/{item['id']}", headers=headers)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                sharing = pool.submit(share)
+                deleting = pool.submit(delete)
+                share_response, delete_response = sharing.result(), deleting.result()
+            assert delete_response.status_code == 200
+            assert share_response.status_code in (200, 404)
+            if share_response.status_code == 200:
+                assert client.get(f"/api/shared-media/{share_response.json()['token']}").status_code == 404
+            with Session(engine) as session:
+                assert session.exec(select(main.MediaShareLink)).all() == []
     finally:
         engine.dispose()
 

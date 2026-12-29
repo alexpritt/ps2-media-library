@@ -1,4 +1,19 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
+
+async function trackCollectionCancellations(page: Page) {
+  await page.addInitScript(() => {
+    const fetchOriginal = window.fetch;
+    const cancelled: string[] = [];
+    (window as Window & { cancelledCollectionRequests: string[] }).cancelledCollectionRequests = cancelled;
+    window.fetch = (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, location.href);
+      if (url.pathname === '/api/media' && init?.signal) {
+        init.signal.addEventListener('abort', () => cancelled.push(url.search), { once: true });
+      }
+      return fetchOriginal(input, init);
+    };
+  });
+}
 
 const pagedAlbums = Array.from({ length: 101 }, (_, index) => ({
   id: index + 1,
@@ -50,6 +65,57 @@ test('all metadata pages are available to library search', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Open Paged Album 101' })).toBeVisible();
 });
 
+test('search and filters reuse the sorted collection while preserving matching and local ratings', async ({ page }) => {
+  await page.addInitScript(() => {
+    const original = String.prototype.localeCompare;
+    const tracked = window as Window & { libraryTitleComparisons: number };
+    tracked.libraryTitleComparisons = 0;
+    String.prototype.localeCompare = function (other, locales, options) {
+      if (String(this).startsWith('Benchmark Title') && other.startsWith('Benchmark Title')) {
+        tracked.libraryTitleComparisons += 1;
+      }
+      return original.call(this, other, locales, options);
+    };
+    localStorage.setItem('ps2-local-star-rating-overrides', JSON.stringify({ 1: 5 }));
+  });
+  const items = pagedAlbums.slice(0, 50).map((item, index) => ({
+    ...item,
+    title: `Benchmark Title ${String(50 - index).padStart(3, '0')}`,
+    category: 'Games',
+    platform: 'PlayStation 2',
+    players: index === 0 ? 2 : 1,
+    notes: index === 0 ? 'A secret needle in the notes' : null,
+    star_rating: index === 1 ? 5 : null,
+  }));
+  await page.route(/\/api\/media\?/, route => route.fulfill({ json: items }));
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Games', exact: true }).click();
+  await page.getByRole('button', { name: 'Select PlayStation 2' }).click();
+  await expect(page.locator('.library-card .library-title').first()).toHaveText('Benchmark Title 001');
+  expect(await page.evaluate(() => (window as Window & { libraryTitleComparisons: number }).libraryTitleComparisons)).toBeGreaterThan(0);
+  await page.evaluate(() => { (window as Window & { libraryTitleComparisons: number }).libraryTitleComparisons = 0; });
+
+  await page.getByRole('button', { name: 'Toggle search' }).click();
+  const search = page.getByRole('searchbox', { name: 'Search library' });
+  await search.fill('  SECRET NEEDLE  ');
+  await expect(page.getByRole('button', { name: 'Open Benchmark Title 050' })).toBeVisible();
+  await expect(page.locator('.library-card')).toHaveCount(1);
+  await search.fill('player count 2');
+  await expect(page.getByRole('button', { name: 'Open Benchmark Title 050' })).toBeVisible();
+  await page.getByRole('button', { name: 'Filter by star rating' }).click();
+  await page.getByRole('menuitem', { name: '5★+' }).click();
+  await expect(page.locator('.library-card')).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Open Benchmark Title 050' })).toBeVisible();
+  expect(await page.evaluate(() => (window as Window & { libraryTitleComparisons: number }).libraryTitleComparisons)).toBe(0);
+
+  items.push({ ...items[0], id: 51, title: 'Benchmark Title 000', notes: null });
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
+  await page.getByRole('button', { name: 'Select PlayStation 2' }).click();
+  await expect(page.locator('.library-card .library-title').first()).toHaveText('Benchmark Title 000');
+  expect(await page.evaluate(() => (window as Window & { libraryTitleComparisons: number }).libraryTitleComparisons)).toBeGreaterThan(0);
+});
+
 test('a malformed later page fails the whole library and retry reloads it', async ({ page }) => {
   let failNextPage = true;
   await page.route('**/api/media**', async route => {
@@ -78,6 +144,8 @@ test('a stale later page cannot replace the wish list', async ({ page }) => {
   let releasePage = () => {};
   const gate = new Promise<void>(resolve => { releasePage = resolve; });
   let pageStarted = false;
+  let pageFinished = false;
+  await trackCollectionCancellations(page);
   await page.route('**/api/media**', async route => {
     const url = new URL(route.request().url());
     if (url.pathname !== '/api/media') return route.continue();
@@ -90,7 +158,8 @@ test('a stale later page cannot replace the wish list', async ({ page }) => {
       json: after
         ? { items: pagedAlbums.slice(100), nextAfter: null, throughId: 101 }
         : { items: pagedAlbums.slice(0, 100), nextAfter: 100, throughId: 101 },
-    });
+    }).catch(() => {});
+    if (after && url.searchParams.get('category') === 'Music') pageFinished = true;
   });
   try {
     await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -98,16 +167,90 @@ test('a stale later page cannot replace the wish list', async ({ page }) => {
     await page.getByRole('button', { name: 'Music', exact: true }).click();
     await expect.poll(() => pageStarted).toBe(true);
     await page.getByRole('button', { name: 'Show Music Wish List' }).click();
+    await expect.poll(() => page.evaluate(() =>
+      (window as Window & { cancelledCollectionRequests: string[] }).cancelledCollectionRequests
+        .some(query => new URLSearchParams(query).get('after_id') === '100'))).toBe(true);
     await expect(page.getByText('No albums on this wish list yet.')).toBeVisible();
-    const response = page.waitForResponse(response =>
-      new URL(response.url()).searchParams.get('after_id') === '100'
-      && new URL(response.url()).searchParams.get('category') === 'Music');
     releasePage();
-    await response;
+    await expect.poll(() => pageFinished).toBe(true);
     await expect(page.locator('.library-screen .library-header-subcopy')).toContainText('WISH LIST');
     await expect(page.getByRole('button', { name: 'Open Paged Album 1', exact: true })).toHaveCount(0);
   } finally {
     releasePage();
+  }
+});
+
+for (const navigation of ['button', 'browser'] as const) {
+  test(`leaving a loading library via ${navigation} cancels its request and history reloads it`, async ({ page }) => {
+    let release = () => {};
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let requests = 0;
+    await trackCollectionCancellations(page);
+    await page.route('**/api/media**', async route => {
+      const url = new URL(route.request().url());
+      if (url.pathname !== '/api/media' || url.searchParams.get('category') !== 'Music') return route.continue();
+      requests += 1;
+      if (requests === 1) await gate;
+      await route.fulfill({ json: [pagedAlbums[0]] }).catch(() => {});
+    });
+    try {
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await page.goto('/');
+      await page.getByRole('button', { name: 'Music', exact: true }).click();
+      await expect.poll(() => requests).toBe(1);
+      await expect(page.locator('.library-screen')).toBeVisible();
+      if (navigation === 'button') await page.getByRole('button', { name: 'Back', exact: true }).click();
+      else await page.goBack();
+      await expect.poll(() => page.evaluate(() =>
+        (window as Window & { cancelledCollectionRequests: string[] }).cancelledCollectionRequests
+          .some(query => new URLSearchParams(query).get('category') === 'Music'))).toBe(true);
+      await expect(page.getByRole('button', { name: 'Games', exact: true })).toBeVisible();
+      release();
+      if (navigation === 'button') await page.goBack();
+      else await page.goForward();
+      await expect(page.getByRole('button', { name: 'Open Paged Album 1', exact: true })).toBeVisible();
+      expect(requests).toBe(2);
+      await expect(page.getByRole('alert')).toHaveCount(0);
+    } finally {
+      release();
+    }
+  });
+}
+
+test('opening a shared item cancels an unrelated in-flight library request', async ({ page }) => {
+  let release = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let requests = 0;
+  const token = 'a'.repeat(32);
+  await trackCollectionCancellations(page);
+  await page.route(`**/api/shared-media/${token}`, route => route.fulfill({ json: pagedAlbums[0] }));
+  await page.route('**/api/media**', async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname !== '/api/media' || url.searchParams.get('category') !== 'Music') return route.continue();
+    requests += 1;
+    if (requests === 1) await gate;
+    await route.fulfill({ json: [pagedAlbums[0]] }).catch(() => {});
+  });
+  try {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Music', exact: true }).click();
+    await expect.poll(() => requests).toBe(1);
+    await expect(page.locator('.library-screen')).toBeVisible();
+    await page.evaluate(token => {
+      const state = { stage: 'details', category: 'Music', console: null, itemId: 1, page: 0 };
+      history.pushState(state, '', `/?item=${token}`);
+      dispatchEvent(new PopStateEvent('popstate', { state }));
+    }, token);
+    await expect.poll(() => page.evaluate(() =>
+      (window as Window & { cancelledCollectionRequests: string[] }).cancelledCollectionRequests
+        .some(query => new URLSearchParams(query).get('category') === 'Music'))).toBe(true);
+    await expect(page.locator('.details-line-2')).toHaveText('Paged Album 1');
+    await expect.poll(() => requests).toBe(2);
+    release();
+    await expect(page.locator('.details-line-2')).toHaveText('Paged Album 1');
+  } finally {
+    release();
   }
 });
 
@@ -349,10 +492,11 @@ test('a stale library failure does not replace the wish list', async ({ page }) 
   let releaseRequest = () => {};
   const requestGate = new Promise<void>(resolve => { releaseRequest = resolve; });
   let requestStarted = false;
+  await trackCollectionCancellations(page);
   await page.route(/\/api\/media\?/, async route => {
     requestStarted = true;
     await requestGate;
-    await route.abort();
+    await route.abort().catch(() => {});
   });
 
   try {
@@ -365,12 +509,11 @@ test('a stale library failure does not replace the wish list', async ({ page }) 
     await expect(page.locator('.library-screen .library-header-subcopy')).toHaveText('LOADING LIBRARY...');
 
     await page.getByRole('button', { name: 'Show Game Wish List' }).click();
+    await expect.poll(() => page.evaluate(() =>
+      (window as Window & { cancelledCollectionRequests: string[] }).cancelledCollectionRequests
+        .some(query => new URLSearchParams(query).get('category') === 'Games'))).toBe(true);
     await expect(page.getByText('No games on this wish list yet...')).toBeVisible();
-    const failedRequest = page.waitForEvent('requestfailed', {
-      predicate: request => /\/api\/media\?/.test(request.url()),
-    });
     releaseRequest();
-    await failedRequest;
     await expect(page.getByRole('alert')).toHaveCount(0);
     await expect(page.locator('.library-screen .library-header-subcopy')).toContainText('WISH LIST');
   } finally {
