@@ -17,8 +17,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - service: api
-            url: https://ps2-media-library-api.fly.dev/api/health
+          - service: api-contract
+            url: https://ps2-media-library-api.fly.dev
           - service: frontend
             url: https://theavenoircollection.com/
     steps:

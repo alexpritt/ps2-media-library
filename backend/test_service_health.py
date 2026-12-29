@@ -6,8 +6,10 @@ from unittest.mock import patch
 from urllib.error import URLError
 
 import pytest
+from fastapi.testclient import TestClient
 
 import check_service_health as monitor
+import main
 
 
 @pytest.fixture
@@ -16,6 +18,32 @@ def health_server():
         def do_GET(self):
             responses = {
                 "/api": (200, "application/json", b'{"status":"ok"}'),
+                "/api/health": (200, "application/json", b'{"status":"ok"}'),
+                "/openapi.json": (
+                    200,
+                    "application/json",
+                    b'{"paths":{"/api/collection/overview":{"get":{}},"/api/collection/index":{"get":{}},"/api/collection/page":{"get":{}}}}',
+                ),
+                "/api/collection/overview": (
+                    200,
+                    "application/json",
+                    b'{"totalGames":1,"cibTotal":1.5,"platformCounts":[{"platform":"PlayStation 2","count":1}]}',
+                ),
+                "/api/collection/index?category=Games": (
+                    200,
+                    "application/json",
+                    b'[{"id":1,"title":"Test Game","category":"Games","priceValue":1.5}]',
+                ),
+                "/api/collection/index?category=Music": (
+                    200,
+                    "application/json",
+                    b'[{"id":2,"title":"Test Album","category":"Music","priceValue":2}]',
+                ),
+                "/api/collection/page?ids=1&ids=2": (
+                    200,
+                    "application/json",
+                    b'[{"id":1},{"id":2}]',
+                ),
                 "/frontend": (200, "text/html", b'<div id="app"></div><script type="module" src="/app.js"></script>'),
                 "/wrong-status": (200, "application/json", b'{"status":"degraded"}'),
                 "/bad-json": (200, "application/json", b"{"),
@@ -52,6 +80,39 @@ def health_server():
 @pytest.mark.parametrize(("kind", "path"), [("api", "/api"), ("frontend", "/frontend")])
 def test_healthy_endpoints(kind, path, health_server):
     monitor.check_once(kind, health_server + path)
+
+
+def test_api_contract_checks_collection_routes_and_responses(health_server):
+    monitor.check_once("api-contract", health_server)
+
+
+def test_api_contract_rejects_missing_collection_routes(health_server):
+    incomplete_spec = {"paths": {"/api/collection/overview": {"get": {}}}}
+    with patch.object(monitor, "read_json", side_effect=[{"status": "ok"}, incomplete_spec]):
+        with pytest.raises(monitor.HealthCheckError, match="collection routes are missing"):
+            monitor.check_api_contract(health_server)
+
+
+def test_api_contract_rejects_invalid_collection_index(health_server):
+    collection_paths = {
+        "/api/collection/overview": {"get": {}},
+        "/api/collection/index": {"get": {}},
+        "/api/collection/page": {"get": {}},
+    }
+    overview = {"totalGames": 0, "cibTotal": 0, "platformCounts": []}
+    invalid_game_index = [{"id": 1, "title": "Test Game", "category": "Games", "priceValue": "invalid"}]
+    with patch.object(
+        monitor,
+        "read_json",
+        side_effect=[
+            {"status": "ok"},
+            {"paths": collection_paths},
+            overview,
+            invalid_game_index,
+        ],
+    ):
+        with pytest.raises(monitor.HealthCheckError, match="Games collection index response is invalid"):
+            monitor.check_api_contract(health_server)
 
 
 @pytest.mark.parametrize(("kind", "path", "message"), [
@@ -95,6 +156,14 @@ def test_network_failure_is_reported_without_response_contents():
     assert "internal detail" not in str(exc.value)
 
 
+@pytest.mark.parametrize("path", ["/api", "/api/route-that-does-not-exist"])
+def test_unknown_api_routes_return_404_instead_of_frontend_build_error(path):
+    with TestClient(main.app) as client:
+        response = client.get(path)
+    assert response.status_code == 404
+    assert response.json() == {"detail": "API endpoint not found."}
+
+
 @pytest.mark.parametrize(("kind", "path"), [("api", "/api"), ("frontend", "/frontend")])
 def test_monitor_cli_succeeds_against_local_endpoints(kind, path, health_server):
     result = subprocess.run(
@@ -103,3 +172,12 @@ def test_monitor_cli_succeeds_against_local_endpoints(kind, path, health_server)
     )
     assert result.returncode == 0
     assert result.stdout.strip() == f"{kind} check passed"
+
+
+def test_api_contract_monitor_cli_succeeds_against_local_endpoints(health_server):
+    result = subprocess.run(
+        [sys.executable, monitor.__file__, "api-contract", health_server],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert result.returncode == 0
+    assert result.stdout.strip() == "api-contract check passed"

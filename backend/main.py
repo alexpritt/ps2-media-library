@@ -5631,6 +5631,20 @@ def reorder_systems(payload: dict, authorization: Optional[str] = Header(default
         return {"success": True}
 
 
+@app.api_route(
+    "/api",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    include_in_schema=False,
+)
+@app.api_route(
+    "/api/{api_path:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    include_in_schema=False,
+)
+def unknown_api_endpoint(api_path: str = "") -> None:
+    raise HTTPException(status_code=404, detail="API endpoint not found.")
+
+
 if FRONTEND_BUILD_DIR.exists():
     app.mount("/", StaticFiles(directory=str(FRONTEND_BUILD_DIR), html=True), name="frontend")
 
