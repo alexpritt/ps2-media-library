@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { mockOwnedLibrary } from './collection-fixture';
 
 for (const returning of [false, true]) {
   test(`${returning ? 'returning' : 'first-time'} visitors start boot video at the correct time`, async ({ page }) => {
@@ -108,10 +109,7 @@ for (const width of [1280, 390]) {
       category: 'Games', platform: 'PlayStation 2', genre: 'Action',
     }));
     let libraryLoads = 0;
-    await page.route('**/api/media**', route => {
-      if (new URL(route.request().url()).searchParams.has('category')) libraryLoads += 1;
-      return route.fulfill({ json: items });
-    });
+    await mockOwnedLibrary(page, () => items, () => { libraryLoads += 1; });
     await page.goto('/');
     await page.getByRole('button', { name: 'Games', exact: true }).click();
     await page.getByRole('button', { name: 'Select PlayStation 2' }).click();
@@ -182,10 +180,10 @@ test.describe('native touch pagination', () => {
   test('swipes turn pages, cancellation and vertical gestures do not open items', async ({ page, browserName }) => {
     test.skip(browserName !== 'chromium', 'Chrome DevTools Protocol supplies native touch input.');
     await page.emulateMedia({ reducedMotion: 'reduce' });
-    await page.route('**/api/media**', route => route.fulfill({ json: Array.from({ length: 10 }, (_, index) => ({
+    await mockOwnedLibrary(page, () => Array.from({ length: 10 }, (_, index) => ({
       id: 20000 + index, title: `Touch Game ${index}`, category: 'Games',
       platform: 'PlayStation 2', genre: 'Action',
-    })) }));
+    })));
     await page.goto('/');
     await page.getByRole('button', { name: 'Games', exact: true }).click();
     await page.getByRole('button', { name: 'Select PlayStation 2' }).click();
@@ -246,9 +244,9 @@ test('unsupported boot video falls back to usable library choices', async ({ pag
 
 test('reduced motion skips video and vinyl pops horizontally on keyboard focus', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  await page.route('**/api/media**', route => route.fulfill({ json: [
+  await mockOwnedLibrary(page, () => [
     { id: 10000, title: 'Focused Vinyl', category: 'Music', genre: 'Rock', artist: 'Test Artist' },
-  ] }));
+  ]);
   await page.goto('/');
   await expect(page.getByRole('button', { name: 'Music', exact: true })).toBeVisible();
   await expect(page.locator('.boot-video')).toHaveJSProperty('paused', true);

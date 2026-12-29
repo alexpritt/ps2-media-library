@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { fixtureIndex, fixtureItem, mockOwnedLibrary } from './collection-fixture';
 
 async function trackCollectionCancellations(page: Page) {
   await page.addInitScript(() => {
@@ -7,7 +8,7 @@ async function trackCollectionCancellations(page: Page) {
     (window as Window & { cancelledCollectionRequests: string[] }).cancelledCollectionRequests = cancelled;
     window.fetch = (input, init) => {
       const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, location.href);
-      if (url.pathname === '/api/media' && init?.signal) {
+      if ((url.pathname === '/api/collection/index' || url.pathname === '/api/collection/page') && init?.signal) {
         init.signal.addEventListener('abort', () => cancelled.push(url.search), { once: true });
       }
       return fetchOriginal(input, init);
@@ -39,30 +40,25 @@ const pagedAlbums = Array.from({ length: 101 }, (_, index) => ({
   star_rating: null,
 }));
 
-test('all metadata pages are available to library search', async ({ page }) => {
-  const requests: string[] = [];
-  await page.route('**/api/media**', async route => {
-    const request = route.request();
-    const url = new URL(request.url());
-    if (url.pathname !== '/api/media') return route.continue();
-    expect(request.headers().prefer).toBe('collection=paged, artwork=references');
-    const after = url.searchParams.get('after_id');
-    if (url.searchParams.get('category') === 'Music') requests.push(after ?? 'first');
-    if (after) expect(url.searchParams.get('through_id')).toBe('101');
-    await route.fulfill({
-      json: after
-        ? { items: pagedAlbums.slice(100), nextAfter: null, throughId: 101 }
-        : { items: pagedAlbums.slice(0, 100), nextAfter: 100, throughId: 101 },
-    });
+test('all indexed titles are available to library search', async ({ page }) => {
+  const requests: number[][] = [];
+  await page.route('**/api/collection/index?**', route =>
+    route.fulfill({ json: pagedAlbums.map(fixtureItem).map(fixtureIndex) }));
+  await page.route('**/api/collection/page?**', route => {
+    const ids = new URL(route.request().url()).searchParams.getAll('ids').map(Number);
+    requests.push(ids);
+    return route.fulfill({ json: ids.map(id => fixtureItem(pagedAlbums[id - 1])) });
   });
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.goto('/');
   await page.getByRole('button', { name: 'Music', exact: true }).click();
   await expect(page.locator('.library-screen .library-header-subcopy')).toContainText('101 ');
-  expect(requests).toEqual(['first', '100']);
+  await expect(page.getByRole('button', { name: 'Open Paged Album 1', exact: true })).toBeVisible();
+  expect(requests).toHaveLength(1);
   await page.getByRole('button', { name: 'Toggle search' }).click();
   await page.getByRole('searchbox', { name: 'Search library' }).fill('Paged Album 101');
   await expect(page.getByRole('button', { name: 'Open Paged Album 101' })).toBeVisible();
+  expect(requests[1]).toEqual([101]);
 });
 
 test('search and filters reuse the sorted collection while preserving matching and local ratings', async ({ page }) => {
@@ -87,7 +83,7 @@ test('search and filters reuse the sorted collection while preserving matching a
     notes: index === 0 ? 'A secret needle in the notes' : null,
     star_rating: index === 1 ? 5 : null,
   }));
-  await page.route(/\/api\/media\?/, route => route.fulfill({ json: items }));
+  await mockOwnedLibrary(page, () => items);
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.goto('/');
   await page.getByRole('button', { name: 'Games', exact: true }).click();
@@ -116,19 +112,18 @@ test('search and filters reuse the sorted collection while preserving matching a
   expect(await page.evaluate(() => (window as Window & { libraryTitleComparisons: number }).libraryTitleComparisons)).toBeGreaterThan(0);
 });
 
-test('a malformed later page fails the whole library and retry reloads it', async ({ page }) => {
+test('a malformed visible page fails the library and retry reloads it', async ({ page }) => {
   let failNextPage = true;
-  await page.route('**/api/media**', async route => {
-    const url = new URL(route.request().url());
-    if (url.pathname !== '/api/media') return route.continue();
-    const after = url.searchParams.get('after_id');
-    const invalid = after && url.searchParams.get('category') === 'Music' && failNextPage;
-    if (invalid) failNextPage = false;
-    await route.fulfill({
-      json: after
-        ? { items: pagedAlbums.slice(100), nextAfter: null, throughId: invalid ? 102 : 101 }
-        : { items: pagedAlbums.slice(0, 100), nextAfter: 100, throughId: 101 },
-    });
+  await page.route('**/api/collection/index?**', route =>
+    route.fulfill({ json: pagedAlbums.map(fixtureItem).map(fixtureIndex) }));
+  await page.route('**/api/collection/page?**', route => {
+    const ids = new URL(route.request().url()).searchParams.getAll('ids').map(Number);
+    const data = ids.map(id => fixtureItem(pagedAlbums[id - 1]));
+    if (failNextPage) {
+      failNextPage = false;
+      data[0].title = 'Changed item';
+    }
+    return route.fulfill({ json: data });
   });
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.goto('/');
@@ -140,26 +135,20 @@ test('a malformed later page fails the whole library and retry reloads it', asyn
   await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
-test('a stale later page cannot replace the wish list', async ({ page }) => {
+test('a stale visible page cannot replace the wish list', async ({ page }) => {
   let releasePage = () => {};
   const gate = new Promise<void>(resolve => { releasePage = resolve; });
   let pageStarted = false;
   let pageFinished = false;
   await trackCollectionCancellations(page);
-  await page.route('**/api/media**', async route => {
-    const url = new URL(route.request().url());
-    if (url.pathname !== '/api/media') return route.continue();
-    const after = url.searchParams.get('after_id');
-    if (after && url.searchParams.get('category') === 'Music') {
-      pageStarted = true;
-      await gate;
-    }
-    await route.fulfill({
-      json: after
-        ? { items: pagedAlbums.slice(100), nextAfter: null, throughId: 101 }
-        : { items: pagedAlbums.slice(0, 100), nextAfter: 100, throughId: 101 },
-    }).catch(() => {});
-    if (after && url.searchParams.get('category') === 'Music') pageFinished = true;
+  await page.route('**/api/collection/index?**', route =>
+    route.fulfill({ json: pagedAlbums.map(fixtureItem).map(fixtureIndex) }));
+  await page.route('**/api/collection/page?**', async route => {
+    const ids = new URL(route.request().url()).searchParams.getAll('ids').map(Number);
+    pageStarted = true;
+    await gate;
+    await route.fulfill({ json: ids.map(id => fixtureItem(pagedAlbums[id - 1])) }).catch(() => {});
+    pageFinished = true;
   });
   try {
     await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -169,7 +158,7 @@ test('a stale later page cannot replace the wish list', async ({ page }) => {
     await page.getByRole('button', { name: 'Show Music Wish List' }).click();
     await expect.poll(() => page.evaluate(() =>
       (window as Window & { cancelledCollectionRequests: string[] }).cancelledCollectionRequests
-        .some(query => new URLSearchParams(query).get('after_id') === '100'))).toBe(true);
+        .some(query => new URLSearchParams(query).has('ids')))).toBe(true);
     await expect(page.getByText('No albums on this wish list yet.')).toBeVisible();
     releasePage();
     await expect.poll(() => pageFinished).toBe(true);
@@ -186,12 +175,14 @@ for (const navigation of ['button', 'browser'] as const) {
     const gate = new Promise<void>(resolve => { release = resolve; });
     let requests = 0;
     await trackCollectionCancellations(page);
-    await page.route('**/api/media**', async route => {
+    await page.route('**/api/collection/page?**', route =>
+      route.fulfill({ json: [fixtureItem(pagedAlbums[0])] }));
+    await page.route('**/api/collection/index?**', async route => {
       const url = new URL(route.request().url());
-      if (url.pathname !== '/api/media' || url.searchParams.get('category') !== 'Music') return route.continue();
+      if (url.searchParams.get('category') !== 'Music') return route.continue();
       requests += 1;
       if (requests === 1) await gate;
-      await route.fulfill({ json: [pagedAlbums[0]] }).catch(() => {});
+      await route.fulfill({ json: [fixtureIndex(fixtureItem(pagedAlbums[0]))] }).catch(() => {});
     });
     try {
       await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -224,12 +215,14 @@ test('opening a shared item cancels an unrelated in-flight library request', asy
   const token = 'a'.repeat(32);
   await trackCollectionCancellations(page);
   await page.route(`**/api/shared-media/${token}`, route => route.fulfill({ json: pagedAlbums[0] }));
-  await page.route('**/api/media**', async route => {
+  await page.route('**/api/collection/page?**', route =>
+    route.fulfill({ json: [fixtureItem(pagedAlbums[0])] }));
+  await page.route('**/api/collection/index?**', async route => {
     const url = new URL(route.request().url());
-    if (url.pathname !== '/api/media' || url.searchParams.get('category') !== 'Music') return route.continue();
+    if (url.searchParams.get('category') !== 'Music') return route.continue();
     requests += 1;
     if (requests === 1) await gate;
-    await route.fulfill({ json: [pagedAlbums[0]] }).catch(() => {});
+    await route.fulfill({ json: [fixtureIndex(fixtureItem(pagedAlbums[0]))] }).catch(() => {});
   });
   try {
     await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -259,7 +252,7 @@ test('real collection pages include every matching album', async ({ page }) => {
   const login = await page.request.post('/api/admin/login', { data: { password: 'test-admin-password' } });
   const headers = { Authorization: `Bearer ${(await login.json()).token}` };
   const ids: number[] = [];
-  const pageCursors: string[] = [];
+  const pageRequests: number[][] = [];
   try {
     for (let index = 1; index <= 101; index++) {
       const response = await page.request.post('/api/media', { headers, data: {
@@ -270,19 +263,21 @@ test('real collection pages include every matching album', async ({ page }) => {
     }
     page.on('response', response => {
       const url = new URL(response.url());
-      if (url.pathname === '/api/media' && url.searchParams.get('category') === 'Music') {
-        pageCursors.push(url.searchParams.get('after_id') ?? 'first');
+      if (url.pathname === '/api/collection/page') {
+        pageRequests.push(url.searchParams.getAll('ids').map(Number));
       }
     });
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await page.goto('/');
     await page.getByRole('button', { name: 'Music', exact: true }).click();
     await expect(page.getByRole('button', { name: 'Toggle search' })).toBeVisible();
-    await expect.poll(() => pageCursors.length).toBeGreaterThan(1);
+    await expect(page.getByRole('button', { name: 'Open Real Paged Album 1', exact: true })).toBeVisible();
+    expect(pageRequests).toHaveLength(1);
+    expect(pageRequests[0].length).toBeLessThanOrEqual(15);
     await page.getByRole('button', { name: 'Toggle search' }).click();
     await page.getByRole('searchbox', { name: 'Search library' }).fill('Real Paged Album 101');
     await expect(page.getByRole('button', { name: 'Open Real Paged Album 101' })).toBeVisible();
-    expect(pageCursors[0]).toBe('first');
+    expect(pageRequests[1]).toEqual([ids[100]]);
   } finally {
     for (const id of ids) {
       const response = await page.request.delete(`/api/media/${id}`, { headers });
@@ -298,7 +293,12 @@ for (const { category, failure, width } of [
 ] as const) {
   test(`${category} library reports ${failure} errors and can retry`, async ({ page }) => {
     let attempts = 0;
-    await page.route(/\/api\/media\?/, async route => {
+    const item = fixtureItem({
+      id: 98765, title: 'Retry Test Item', category,
+      platform: category === 'Games' ? 'PlayStation 2' : null, genre: 'Action',
+    });
+    await page.route('**/api/collection/page?**', route => route.fulfill({ json: [item] }));
+    await page.route('**/api/collection/index?**', async route => {
       attempts += 1;
       if (attempts === 1) {
         if (failure === 'http') {
@@ -311,32 +311,8 @@ for (const { category, failure, width } of [
         return;
       }
 
-      const platform = new URL(route.request().url()).searchParams.get('platform');
-      await route.fulfill({
-        json: [{
-          id: 98765,
-          title: 'Retry Test Item',
-          category,
-          platform,
-          genre: 'Action',
-          genres: null,
-          year_released: null,
-          release_date: null,
-          rating: null,
-          players: null,
-          cooperative: null,
-          artist: null,
-          publisher: null,
-          format: null,
-          region: null,
-          cover_image: null,
-          spine_image: null,
-          disc_image: null,
-          tags: null,
-          notes: null,
-          star_rating: null,
-        }],
-      });
+      item.platform = new URL(route.request().url()).searchParams.get('platform');
+      await route.fulfill({ json: [fixtureIndex(item)] });
     });
 
     await page.setViewportSize({ width, height: 844 });
@@ -363,7 +339,7 @@ for (const { category, failure, width } of [
 }
 
 test('a successfully loaded empty game library remains an empty state', async ({ page }) => {
-  await page.route(/\/api\/media\?/, route => route.fulfill({ json: [] }));
+  await mockOwnedLibrary(page, () => []);
   await page.goto('/');
   await page.locator('.boot-screen').press('Space');
   await page.getByRole('button', { name: 'Games', exact: true }).click();
@@ -382,10 +358,10 @@ for (const { category, width } of [
   test(`${category} search explains empty results and restores the library at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
     await page.emulateMedia({ reducedMotion: 'reduce' });
-    await page.route(/\/api\/media\?/, route => route.fulfill({ json: [{
+    await mockOwnedLibrary(page, () => [{
       id: 98765, title: 'Visible Sample', category,
       platform: 'PlayStation 2', artist: 'Sample Artist',
-    }] }));
+    }]);
     await page.goto('/');
     await page.getByRole('button', { name: category, exact: true }).click();
     if (category === 'Games') {
@@ -414,7 +390,7 @@ for (const { category, width } of [
 
 test('an empty music library has an explanatory state', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  await page.route(/\/api\/media\?/, route => route.fulfill({ json: [] }));
+  await mockOwnedLibrary(page, () => []);
   await page.goto('/');
   await page.getByRole('button', { name: 'Music', exact: true }).click();
   await expect(page.getByText('No albums in your library yet.')).toBeVisible();
@@ -429,10 +405,10 @@ for (const { width, height, category } of [
   test(`${category} controls and content have separate space at ${width}x${height}`, async ({ page }) => {
     await page.setViewportSize({ width, height });
     await page.emulateMedia({ reducedMotion: 'reduce' });
-    await page.route('**/api/media**', route => route.fulfill({ json: Array.from({ length: 20 }, (_, index) => ({
+    await mockOwnedLibrary(page, () => Array.from({ length: 20 }, (_, index) => ({
       id: 70000 + index, title: `Layout item ${index}`, category,
       platform: 'PlayStation 2', artist: 'Sample Artist',
-    })) }));
+    })));
     await page.goto('/');
     await page.getByRole('button', { name: category, exact: true }).click();
 
@@ -493,7 +469,7 @@ test('a stale library failure does not replace the wish list', async ({ page }) 
   const requestGate = new Promise<void>(resolve => { releaseRequest = resolve; });
   let requestStarted = false;
   await trackCollectionCancellations(page);
-  await page.route(/\/api\/media\?/, async route => {
+  await page.route('**/api/collection/index?**', async route => {
     requestStarted = true;
     await requestGate;
     await route.abort().catch(() => {});

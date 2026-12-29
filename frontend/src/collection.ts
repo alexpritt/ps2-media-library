@@ -9,6 +9,80 @@ export type CollectionOverview = {
   platformCounts: { platform: string | null; count: number }[];
 };
 
+export type CollectionIndexItem = Pick<MediaItem,
+  'id' | 'title' | 'category' | 'platform' | 'genre' | 'genres' | 'year_released' | 'release_date'
+  | 'rating' | 'players' | 'cooperative' | 'artist' | 'publisher' | 'tags' | 'notes' | 'star_rating'
+> & { priceValue: number };
+
+const indexFields: (keyof Omit<CollectionIndexItem, 'priceValue'>)[] = [
+  'id', 'title', 'category', 'platform', 'genre', 'genres', 'year_released', 'release_date',
+  'rating', 'players', 'cooperative', 'artist', 'publisher', 'tags', 'notes', 'star_rating',
+];
+
+export function collectionPrice(item: Pick<MediaItem, 'price_data_json'>, preferMusicStandard: boolean): number {
+  if (!item.price_data_json) return 0;
+  try {
+    const parsed: unknown = JSON.parse(item.price_data_json);
+    if (!parsed || typeof parsed !== 'object' || !('average' in parsed)
+      || !parsed.average || typeof parsed.average !== 'object') return 0;
+    const average = parsed.average as Record<string, unknown>;
+    const price = average[preferMusicStandard ? 'standard' : 'cib'];
+    if (!price || typeof price !== 'object' || !('value' in price)
+      || typeof price.value !== 'number' || !Number.isFinite(price.value)) return 0;
+    return price.value;
+  } catch {
+    return 0;
+  }
+}
+
+export async function fetchCollectionIndex(
+  params: URLSearchParams, apiPath: ApiPath, signal: AbortSignal,
+): Promise<CollectionIndexItem[]> {
+  const response = await fetch(apiPath(`/api/collection/index?${params}`), { signal });
+  if (!response.ok) throw new Error(`Collection index request failed (${response.status}).`);
+  const data: unknown = await response.json();
+  if (!Array.isArray(data)) throw new Error('Invalid collection index.');
+  const ids = new Set<number>();
+  const nullableString = (value: unknown) => value === null || typeof value === 'string';
+  const nullableNumber = (value: unknown) => value === null || (typeof value === 'number' && Number.isFinite(value));
+  for (const value of data) {
+    if (!value || typeof value !== 'object') throw new Error('Invalid collection index item.');
+    const item = value as Record<string, unknown>;
+    if (typeof item.id !== 'number' || !Number.isSafeInteger(item.id) || item.id < 1 || ids.has(item.id)
+      || typeof item.title !== 'string' || typeof item.category !== 'string' || typeof item.genre !== 'string'
+      || item.category !== params.get('category')
+      || (params.has('platform') && item.platform !== params.get('platform'))
+      || !['platform', 'genres', 'release_date', 'rating', 'cooperative', 'artist', 'publisher', 'tags', 'notes']
+        .every((key) => nullableString(item[key]))
+      || !['year_released', 'players', 'star_rating'].every((key) => nullableNumber(item[key]))
+      || typeof item.priceValue !== 'number' || !Number.isFinite(item.priceValue)) {
+      throw new Error('Invalid collection index item.');
+    }
+    ids.add(item.id);
+  }
+  return data as CollectionIndexItem[];
+}
+
+export async function fetchVisibleCollectionPage(
+  entries: CollectionIndexItem[], apiPath: ApiPath, signal: AbortSignal,
+): Promise<MediaItem[]> {
+  const params = new URLSearchParams();
+  for (const item of entries) params.append('ids', String(item.id));
+  const response = await fetch(apiPath(`/api/collection/page?${params}`), { signal });
+  if (!response.ok) throw new Error(`Collection page request failed (${response.status}).`);
+  const data: unknown = await response.json();
+  if (!Array.isArray(data) || data.length !== entries.length) throw new Error('Invalid collection page.');
+  for (let index = 0; index < entries.length; index += 1) {
+    const item = data[index];
+    if (!isCollectionItem(item) || !('price_data_json' in item) || !('price_last_fetched_at' in item)
+      || indexFields.some((field) => item[field] !== entries[index][field])
+      || collectionPrice(item, item.category === 'Music') !== entries[index].priceValue) {
+      throw new Error('The collection changed while loading. Refresh the library.');
+    }
+  }
+  return mediaWithArtworkUrls(data, apiPath);
+}
+
 export function isCollectionOverview(value: unknown): value is CollectionOverview {
   if (!value || typeof value !== 'object' || !('totalGames' in value) || typeof value.totalGames !== 'number'
     || !Number.isSafeInteger(value.totalGames) || value.totalGames < 0

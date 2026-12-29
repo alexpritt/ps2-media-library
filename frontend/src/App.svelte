@@ -4,7 +4,7 @@
   import type { TransitionConfig } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import type { MediaItem, EditableSystem } from './types';
-  import { fetchCollection, isCollectionItem, isCollectionOverview, mediaWithArtworkUrls, omitUnchangedArtwork, type CollectionOverview, type GameArtField } from './collection';
+  import { collectionPrice, fetchCollection, fetchCollectionIndex, fetchVisibleCollectionPage, isCollectionItem, isCollectionOverview, mediaWithArtworkUrls, omitUnchangedArtwork, type CollectionIndexItem, type CollectionOverview, type GameArtField } from './collection';
   import { matchesLibrarySearch } from './librarySearch';
   import { createLocalWishlistStore, sameWishlistValue } from './localWishlist';
   import MusicReleasePicker, { type MusicReleaseData } from './MusicReleasePicker.svelte';
@@ -330,6 +330,12 @@
   let selectedConsole: string | null = null;
   let libraryView: LibraryView = 'owned';
   let media: MediaItem[] = [];
+  let collectionIndex: CollectionIndexItem[] = [];
+  let collectionIndexReady = false;
+  let visiblePageKey = '';
+  let visiblePageAbort: AbortController | null = null;
+  let visiblePageRequestId = 0;
+  let visiblePageLoading = false;
   let allMedia: MediaItem[] = [];
   let selectedItem: MediaItem | null = null;
   let selectedWishlistItem: WishlistMediaItem | null = null;
@@ -694,21 +700,22 @@
   $: consolePageItems = activeConsoleSource.slice(page * itemsPerPage, page * itemsPerPage + itemsPerPage);
   $: consoleTotalPages = Math.ceil(Math.max(1, activeConsoleSource.length) / itemsPerPage);
   $: currentItems = pagedItems();
-  $: totalPages = Math.ceil(media.length / itemsPerPage);
+  $: libraryEntries = libraryView === 'owned' ? collectionIndex : media;
+  $: totalPages = Math.ceil(libraryEntries.length / itemsPerPage);
   $: libraryCountLabel = category === 'Music'
-    ? `${media.length} ${media.length === 1 ? 'Album' : 'Albums'} ${libraryView === 'wishlist' ? 'on Wish List' : 'in Library'}`
-    : `${media.length} ${media.length === 1 ? 'Game' : 'Games'} ${libraryView === 'wishlist' ? 'on' : 'in'} ${(selectedConsole ?? activeConsole.name)} ${libraryView === 'wishlist' ? 'Wish List' : 'Library'}`;
+    ? `${libraryEntries.length} ${libraryEntries.length === 1 ? 'Album' : 'Albums'} ${libraryView === 'wishlist' ? 'on Wish List' : 'in Library'}`
+    : `${libraryEntries.length} ${libraryEntries.length === 1 ? 'Game' : 'Games'} ${libraryView === 'wishlist' ? 'on' : 'in'} ${(selectedConsole ?? activeConsole.name)} ${libraryView === 'wishlist' ? 'Wish List' : 'Library'}`;
   $: libraryCountCopy = libraryLoading
     ? 'LOADING LIBRARY...'
     : libraryLoadError
       ? 'LIBRARY UNAVAILABLE'
       : category === 'Music'
         ? libraryView === 'wishlist'
-          ? `${media.length} ${media.length === 1 ? 'ALBUM' : 'ALBUMS'} IN WISH LIST`
-          : `${media.length} ${media.length === 1 ? 'ALBUM' : 'ALBUMS'} IN LIBRARY`
+          ? `${libraryEntries.length} ${libraryEntries.length === 1 ? 'ALBUM' : 'ALBUMS'} IN WISH LIST`
+          : `${libraryEntries.length} ${libraryEntries.length === 1 ? 'ALBUM' : 'ALBUMS'} IN LIBRARY`
         : libraryView === 'wishlist'
-          ? `${media.length} ${media.length === 1 ? 'GAME' : 'GAMES'} IN WISH LIST`
-          : `${media.length} ${media.length === 1 ? 'GAME' : 'GAMES'} IN LIBRARY`;
+          ? `${libraryEntries.length} ${libraryEntries.length === 1 ? 'GAME' : 'GAMES'} IN WISH LIST`
+          : `${libraryEntries.length} ${libraryEntries.length === 1 ? 'GAME' : 'GAMES'} IN LIBRARY`;
   $: consoleCountCopy = consoleOverviewStatus || (libraryView === 'wishlist'
     ? `${totalConsoleWishlistCount} ${totalConsoleWishlistCount === 1 ? 'CONSOLE' : 'CONSOLES'} ON WISH LIST`
     : `${totalGameLibraryCount} ${totalGameLibraryCount === 1 ? 'GAME' : 'GAMES'} IN LIBRARY`);
@@ -778,7 +785,7 @@
     ? category === 'Music'
       ? sumCollectionCibOrStandard(musicWishlist, true)
       : wishlistLibraryGamesCostTotal
-    : sumCollectionCibOrStandard(media, category === 'Music');
+    : collectionIndex.reduce((total, item) => total + item.priceValue, 0);
   $: libraryCostLabel = `${category === 'Music' ? 'STANDARD' : 'CIB'} TOTAL ${
     libraryLoading ? 'LOADING' : libraryLoadError ? 'UNAVAILABLE' : formatCurrencyCompact(libraryCostTotal)
   }`;
@@ -791,10 +798,12 @@
   $: libraryGridKey = `${libraryView}-${category ?? ''}-${selectedConsole ?? ''}-${librarySearch.trim().toLowerCase()}-${libraryPlayersFilter ?? 'all'}-${libraryStarFilter ?? 'all'}-${page}`;
   $: libraryHasFilters = !!librarySearch.trim() || libraryPlayersFilter !== null || libraryStarFilter !== null;
   $: selectedCategory = { category: category ?? 'Games', platform: selectedConsole ?? activeConsole.name };
-  $: sortedMedia = [...media].sort((a, b) => a.title.localeCompare(b.title));
+  $: sortedOwnedMedia = [...collectionIndex].sort((a, b) => a.title.localeCompare(b.title));
+  $: sortedWishlistMedia = libraryView === 'wishlist' ? [...media].sort((a, b) => a.title.localeCompare(b.title)) : [];
+  $: sortedMedia = libraryView === 'owned' ? sortedOwnedMedia : sortedWishlistMedia;
   $: filteredMedia = (() => {
     const q = librarySearch.trim().toLowerCase();
-    let result = sortedMedia;
+    let result: (MediaItem | CollectionIndexItem)[] = sortedMedia;
     if (q) {
       result = result.filter((item) => matchesLibrarySearch(item, q));
     }
@@ -803,21 +812,35 @@
     }
     if (libraryStarFilter !== null) {
       result = result.filter((item) => {
-        const combined = combinedStarRating(item);
+        const key = String(item.id);
+        const combined = 'priceValue' in item && key in localStarRatingOverrides
+          ? normalizeStarRating(localStarRatingOverrides[key])
+          : item.star_rating;
         return combined !== null && combined >= libraryStarFilter!;
       });
     }
     return result;
   })();
   $: filteredTotalPages = Math.ceil(Math.max(1, filteredMedia.length) / itemsPerPage);
+  $: desiredIndexPage = libraryView === 'owned'
+    ? filteredMedia.slice(page * itemsPerPage, (page + 1) * itemsPerPage) as CollectionIndexItem[]
+    : [];
+  $: desiredPageKey = desiredIndexPage.map((item) => item.id).join(',');
+  $: if (stage === 'library' && libraryView === 'owned' && collectionIndexReady
+    && !libraryLoading && !libraryLoadError && desiredPageKey !== visiblePageKey) {
+    void loadVisiblePage(desiredIndexPage, desiredPageKey);
+  }
+  $: displayedMedia = libraryView === 'wishlist'
+    ? filteredMedia.slice(page * itemsPerPage, (page + 1) * itemsPerPage) as MediaItem[]
+    : desiredPageKey === visiblePageKey ? media : [];
   $: activeStageTotalPages = stage === 'console'
     ? consoleTotalPages
     : stage === 'library'
       ? filteredTotalPages
       : totalPages;
-  $: if (page >= activeStageTotalPages) page = Math.max(0, activeStageTotalPages - 1);
+  $: if (!libraryLoading && page >= activeStageTotalPages) page = Math.max(0, activeStageTotalPages - 1);
   $: availablePlayerCounts = [...new Set(
-    media.filter((i) => i.players != null).map((i) => i.players as number)
+    libraryEntries.filter((i) => i.players != null).map((i) => i.players as number)
   )].sort((a, b) => a - b);
   $: if (selectedItem?.id != null) {
     const refreshedSelectedItem = allMedia.find((item) => item.id === selectedItem?.id) ?? null;
@@ -3237,24 +3260,8 @@
     return `$${value.toFixed(2)}`;
   }
 
-  function parseCollectionPrice(item: MediaItem, preferMusicStandard: boolean): number {
-    if (!item?.price_data_json) return 0;
-    try {
-      const parsed = JSON.parse(item.price_data_json) as Record<string, unknown>;
-      const average = (parsed?.average ?? {}) as Record<string, unknown>;
-      const gameCib = (average.cib ?? {}) as Record<string, unknown>;
-      const musicStandard = (average.standard ?? {}) as Record<string, unknown>;
-      const value = preferMusicStandard
-        ? (typeof musicStandard.value === 'number' ? musicStandard.value : null)
-        : (typeof gameCib.value === 'number' ? gameCib.value : null);
-      return value != null && Number.isFinite(value) ? value : 0;
-    } catch {
-      return 0;
-    }
-  }
-
   function sumCollectionCibOrStandard(items: MediaItem[], preferMusicStandard: boolean): number {
-    return items.reduce((sum, item) => sum + parseCollectionPrice(item, preferMusicStandard), 0);
+    return items.reduce((sum, item) => sum + collectionPrice(item, preferMusicStandard), 0);
   }
 
   function isBlankTextValue(value: string | null | undefined): boolean {
@@ -3821,6 +3828,9 @@
   function applyOwnedPriceResult(id: number, price: ReturnType<typeof readPriceResult>) {
     allMedia = allMedia.map((entry) => entry.id === id ? { ...entry, ...price } : entry);
     media = media.map((entry) => entry.id === id ? { ...entry, ...price } : entry);
+    collectionIndex = collectionIndex.map((entry) => entry.id === id
+      ? { ...entry, priceValue: collectionPrice(price, entry.category === 'Music') }
+      : entry);
     if (selectedItem?.id === id && !isWishlistMediaItem(selectedItem)) {
       selectedItem = { ...selectedItem, ...price };
     }
@@ -4093,9 +4103,10 @@
           detailRatingMessage = 'Could not save changes.';
           return;
         }
+        collectionIndex = collectionIndex.map((item) => item.id === detailItem?.id ? { ...item, star_rating: nextRating } : item);
         updateLibraryItemStarRating(detailItem.id, nextRating);
       } else {
-        localStarRatingOverrides[String(detailItem.id)] = nextRating;
+        localStarRatingOverrides = { ...localStarRatingOverrides, [String(detailItem.id)]: nextRating };
         persistLocalStarRatingOverrides();
         updateLibraryItemStarRating(detailItem.id, nextRating);
       }
@@ -5656,7 +5667,42 @@
     mediaLoadRequestId += 1;
     mediaLoadAbort?.abort();
     mediaLoadAbort = null;
+    visiblePageRequestId += 1;
+    visiblePageAbort?.abort();
+    visiblePageAbort = null;
+    visiblePageLoading = false;
+    visiblePageKey = '';
+    collectionIndexReady = false;
     libraryLoading = false;
+  }
+
+  async function loadVisiblePage(entries: CollectionIndexItem[], key: string) {
+    const requestId = ++visiblePageRequestId;
+    visiblePageAbort?.abort();
+    visiblePageKey = key;
+    media = [];
+    if (!entries.length) {
+      visiblePageAbort = null;
+      visiblePageLoading = false;
+      return;
+    }
+    const controller = new AbortController();
+    visiblePageAbort = controller;
+    visiblePageLoading = true;
+    try {
+      const items = await fetchVisibleCollectionPage(entries, apiPath, controller.signal);
+      if (requestId !== visiblePageRequestId) return;
+      media = applyLocalStarRatingOverrides(items);
+    } catch (error) {
+      if (requestId !== visiblePageRequestId) return;
+      console.error('Could not load library page:', error);
+      libraryLoadError = 'Could not load your library. Check your connection and try again.';
+    } finally {
+      if (requestId === visiblePageRequestId) {
+        visiblePageAbort = null;
+        visiblePageLoading = false;
+      }
+    }
   }
 
   async function loadMedia(nextCategory: Category | null = category, nextConsole: string | null = selectedConsole, resetPage = true) {
@@ -5674,6 +5720,7 @@
 
     // Clear stale library items immediately so the previous console does not flash.
     media = [];
+    collectionIndex = [];
     brokenCoverIds = new Set();
     brokenSpineIds = new Set();
     brokenDiscIds = new Set();
@@ -5702,10 +5749,11 @@
     const controller = new AbortController();
     mediaLoadAbort = controller;
     try {
-      const data = await fetchCollection(params, () => requestId === mediaLoadRequestId, apiPath, controller.signal);
-      if (!data || requestId !== mediaLoadRequestId) return;
+      const data = await fetchCollectionIndex(params, apiPath, controller.signal);
+      if (requestId !== mediaLoadRequestId) return;
 
-      media = applyLocalStarRatingOverrides(mediaWithArtworkUrls(data, apiPath));
+      collectionIndex = data;
+      collectionIndexReady = true;
       libraryLoading = false;
       if (resetPage) {
         resetLibraryPage();
@@ -8142,14 +8190,14 @@
 
         <div class="library-grid" use:libraryPagination style="--page-direction: {pageDirection};">
           {#key libraryGridKey}
-            {#if libraryLoading}
-              <div class="library-empty-state" role="status">
-                <p class="library-empty-text">Loading library...</p>
-              </div>
-            {:else if libraryLoadError}
+            {#if libraryLoadError}
               <div class="library-empty-state">
                 <p class="library-empty-text" role="alert">{libraryLoadError}</p>
                 <button type="button" class="library-retry" on:click={() => loadMedia()}>Retry</button>
+              </div>
+            {:else if libraryLoading || visiblePageLoading || (libraryView === 'owned' && desiredPageKey !== visiblePageKey)}
+              <div class="library-empty-state" role="status">
+                <p class="library-empty-text">Loading library...</p>
               </div>
             {:else if filteredMedia.length === 0}
               <div class="library-empty-state" aria-live="polite">
@@ -8172,7 +8220,7 @@
                 {/if}
               </div>
             {:else}
-              {#each filteredMedia.slice(page * itemsPerPage, page * itemsPerPage + itemsPerPage) as item, index}
+              {#each displayedMedia as item, index}
                 <button
                   type="button"
                   class="library-card"

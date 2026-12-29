@@ -88,9 +88,9 @@ for (const { failure, width } of [
 
 test('public startup loads the overview but not collection metadata until a library opens', async ({ page }) => {
   const collectionRequests: string[] = [];
-  await page.route('**/api/media**', async route => {
+  await page.route('**/api/**', async route => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/media') collectionRequests.push(url.search);
+    if (url.pathname === '/api/media' || url.pathname === '/api/collection/index') collectionRequests.push(url.search);
     await route.continue();
   });
   const response = page.waitForResponse('**/api/collection/overview');

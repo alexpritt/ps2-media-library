@@ -1,0 +1,81 @@
+name: Weekly collection backup
+
+on:
+  schedule:
+    - cron: '17 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        description: Fail deliberately to test the triggering user's notification settings
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: collection-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    if: github.repository == 'alexpritt/ps2-media-library' && vars.R2_BACKUPS_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Test failure notification
+        if: inputs.test_alert == true
+        run: |
+          echo "Intentional failure to test GitHub Actions notifications." >&2
+          exit 1
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: superfly/flyctl-actions/setup-flyctl@bbcd1a56a152a17ba6a0f72011ea586b7364cbaa
+        with:
+          version: 0.5.42
+      - name: Snapshot and verify off-site backup
+        env:
+          FLY_API_TOKEN: ${{ secrets.BACKUP_FLY_API_TOKEN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_BACKUP_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_BACKUP_SECRET_ACCESS_KEY }}
+          R2_LIFECYCLE_ACCESS_KEY_ID: ${{ secrets.R2_LIFECYCLE_ACCESS_KEY_ID }}
+          R2_LIFECYCLE_SECRET_ACCESS_KEY: ${{ secrets.R2_LIFECYCLE_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_PAGER: ''
+          R2_ENDPOINT: ${{ vars.R2_BACKUP_ENDPOINT }}
+          R2_BUCKET: ${{ vars.R2_BACKUP_BUCKET }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          for name in FLY_API_TOKEN AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY R2_LIFECYCLE_ACCESS_KEY_ID R2_LIFECYCLE_SECRET_ACCESS_KEY R2_ENDPOINT R2_BUCKET; do
+            if [ -z "${!name:-}" ]; then
+              echo "Missing required backup configuration: $name" >&2
+              exit 1
+            fi
+          done
+          if [[ ! "$R2_ENDPOINT" =~ ^https://[a-f0-9]{32}(\.(eu|us|fedramp))?\.r2\.cloudflarestorage\.com$ ]]; then
+            echo "Invalid R2 endpoint." >&2
+            exit 1
+          fi
+          work="$(mktemp -d "$RUNNER_TEMP/collection-backup.XXXXXXXX")"
+          trap 'rm -f -- "$work/snapshot.db" "$work/download.db" "$work/lifecycle.json"; rmdir -- "$work"' EXIT
+          AWS_ACCESS_KEY_ID="$R2_LIFECYCLE_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$R2_LIFECYCLE_SECRET_ACCESS_KEY" \
+            aws --endpoint-url "$R2_ENDPOINT" s3api get-bucket-lifecycle-configuration \
+            --bucket "$R2_BUCKET" > "$work/lifecycle.json"
+          python backend/check_backup_lifecycle.py < "$work/lifecycle.json"
+          flyctl ssh console --quiet --app ps2-media-library-api \
+            --command "python /app/stream_backup.py /data/media.db" > "$work/snapshot.db"
+          python backend/check_backup.py "$work/snapshot.db" --max-age-hours 1
+          key="collection/$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.db"
+          aws --endpoint-url "$R2_ENDPOINT" s3api put-object \
+            --bucket "$R2_BUCKET" --key "$key" --body "$work/snapshot.db" > /dev/null
+          aws --endpoint-url "$R2_ENDPOINT" s3api get-object \
+            --bucket "$R2_BUCKET" --key "$key" "$work/download.db" > /dev/null
+          if ! cmp -s -- "$work/snapshot.db" "$work/download.db"; then
+            echo "Uploaded backup did not match the snapshot." >&2
+            exit 1
+          fi
+          echo "Verified off-site snapshot: $key"
