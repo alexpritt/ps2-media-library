@@ -13,6 +13,8 @@ from sqlalchemy import case, func
 from sqlalchemy.engine import Engine
 from sqlmodel import Field, Session, SQLModel, select
 
+from price_editions import collection_value
+
 
 class MediaItem(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -40,6 +42,7 @@ class MediaItem(SQLModel, table=True):
     plot_rating: Optional[int] = None
     price_data_json: Optional[str] = None
     price_last_fetched_at: Optional[str] = None
+    owned_edition: Optional[str] = None
 
 
 class MediaPage(SQLModel):
@@ -72,26 +75,6 @@ ARTWORK_FIELDS = ("cover_image", "spine_image", "disc_image")
 INDEX_FIELDS = tuple(name for name in CollectionIndexItem.__fields__ if name != "priceValue")
 
 
-def parse_collection_price(raw_price: Optional[str], category: str) -> float:
-    def reject_constant(value):
-        raise ValueError(f"Invalid JSON constant: {value}")
-
-    if not raw_price:
-        return 0.0
-    try:
-        data = json.loads(raw_price, parse_constant=reject_constant)
-        average = data.get("average") if isinstance(data, dict) else None
-        price = average.get("standard" if category == "Music" else "cib") if isinstance(average, dict) else None
-        value = price.get("value") if isinstance(price, dict) else None
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            number = float(value)
-            if math.isfinite(number):
-                return number
-    except (ValueError, TypeError, OverflowError):
-        pass
-    return 0.0
-
-
 def referenced_media_query():
     columns = []
     for name in MediaItem.__fields__:
@@ -120,14 +103,17 @@ def collection_overview(engine: Engine, response: Response) -> dict:
     total = 0.0
     with Session(engine) as session:
         rows = session.exec(
-            select(MediaItem.platform, MediaItem.price_data_json)
+            select(
+                MediaItem.platform, MediaItem.price_data_json, MediaItem.title, MediaItem.tags,
+                MediaItem.owned_edition,
+            )
             .where(MediaItem.category == "Games")
             .order_by(MediaItem.id)
             .execution_options(yield_per=100)
         )
-        for platform, raw_price in rows:
+        for platform, raw_price, title, tags, owned_edition in rows:
             counts[platform] = counts.get(platform, 0) + 1
-            total += parse_collection_price(raw_price, "Games")
+            total += collection_value(raw_price, "Games", title, tags, owned_edition)
     if not math.isfinite(total):
         raise HTTPException(status_code=500, detail="Collection total is not finite")
     response.headers["Cache-Control"] = "no-store"
@@ -140,7 +126,7 @@ def collection_overview(engine: Engine, response: Response) -> dict:
 
 def collection_index(engine: Engine, category: str, platform: Optional[str]) -> StreamingResponse:
     columns = [getattr(MediaItem, name) for name in INDEX_FIELDS]
-    query = select(*columns, MediaItem.price_data_json).where(MediaItem.category == category)
+    query = select(*columns, MediaItem.price_data_json, MediaItem.owned_edition).where(MediaItem.category == category)
     if platform:
         query = query.where(MediaItem.platform == platform)
     query = query.order_by(MediaItem.id).execution_options(yield_per=100)
@@ -152,7 +138,9 @@ def collection_index(engine: Engine, category: str, platform: Optional[str]) -> 
             first = True
             for row in rows:
                 data = dict(row._mapping)
-                data["priceValue"] = parse_collection_price(data.pop("price_data_json"), category)
+                data["priceValue"] = collection_value(
+                    data.pop("price_data_json"), category, data["title"], data["tags"], data.pop("owned_edition")
+                )
                 if not first:
                     yield b","
                 yield json.dumps(data).encode("utf-8")

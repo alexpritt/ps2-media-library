@@ -132,18 +132,83 @@ class PublicPricingAdapterTests(unittest.TestCase):
         self.assertIn("DISCOGS_USER_TOKEN", caught.exception.detail)
         get.assert_not_called()
 
-    def test_discogs_multiple_pressings_require_selection_not_averaging(self):
-        response = provider_response("https://api.discogs.com/database/search", json.dumps({"results": [
-            {"id": 1, "title": "Daft Punk - Discovery"},
-            {"id": 2, "title": "Daft Punk - Discovery"},
+    def test_discogs_estimates_each_edition_from_most_collected_pressing(self):
+        search = provider_response("https://api.discogs.com/database/search", json.dumps({"results": [
+            {"id": 1, "title": "Daft Punk - Discovery", "community": {"have": 5}},
+            {"id": 2, "title": "Daft Punk - Discovery", "community": {"have": 50}},
+            {"id": 3, "title": "Daft Punk - Discovery", "formats": [{"name": "Vinyl", "text": "Blue Translucent"}]},
+            {"id": 4, "title": "Daft Punk - Discovery", "formats": [{"name": "Vinyl", "descriptions": ["LP", "Repress"]}]},
+            {"id": 5, "title": "Daft Punk - Discovery Remixed", "community": {"have": 900}},
         ]}))
-        with patch.object(main, "pricing_get", return_value=response) as get:
-            with self.assertRaises(HTTPException) as caught:
-                main.fetch_discogs_price_data("Discovery", "Daft Punk")
-        self.assertEqual(caught.exception.status_code, 409)
-        self.assertEqual(get.call_count, 1)
+
+        def get(url, params=None):
+            if url.endswith("/search"):
+                return search
+            release_id = int(url.rsplit("/", 1)[-1])
+            return provider_response(url, json.dumps({"lowest_price": {"currency": "USD", "value": release_id * 10}}))
+
+        with patch.object(main, "pricing_get", side_effect=get) as calls:
+            data = main.fetch_discogs_price_data("Discovery", "Daft Punk")
+        self.assertEqual(calls.call_count, 4)
+        self.assertEqual(
+            {edition: entry["value"] for edition, entry in data["average"].items()},
+            {"standard": 20.0, "limited": 30.0, "repress": 40.0},
+        )
+        self.assertTrue(data["estimate"])
         self.assertEqual(main.score_discogs_release({"title": "Daft Punk - Random Access Memories"}, "Daft Punk", "Discovery"), 0)
         self.assertEqual(main.score_discogs_release({"title": "Other Artist - Discovery"}, "Daft Punk", "Discovery"), 0)
+
+    def test_refetch_keeps_manual_prices_and_remembered_release(self):
+        item = main.MediaItem(title="Discovery", artist="Daft Punk", category="Music", genre="", owned_edition="repress")
+        chosen = main._format_discogs_single_release_price(25.0, "standard", "https://www.discogs.com/release/7", 7)
+        with patch.object(main, "fetch_discogs_release_price_data", return_value=chosen) as get:
+            main.apply_price_data_to_item(item, main.fetch_selected_price_data(item, None, 7))
+            data = json.loads(item.price_data_json)
+            self.assertEqual(data["average"]["repress"]["value"], 25.0)
+            item.price_data_json = json.dumps({**data, "manual": {"repress": 40}})
+            main.apply_price_data_to_item(item, main.fetch_price_data_for_item(item))
+        self.assertEqual([call.args[0] for call in get.call_args_list], [7, 7])
+        data = json.loads(item.price_data_json)
+        self.assertEqual((data["manual"], data["pinned_release_id"]), ({"repress": 40}, 7))
+        item.title = "Homework"
+        with patch.object(main, "fetch_discogs_price_data", return_value=None) as estimate:
+            main.fetch_price_data_for_item(item)
+        estimate.assert_called_once()
+
+    def test_automatic_game_lookup_never_searches_and_challenge_pauses_product_pages(self):
+        missing = provider_response("https://www.pricecharting.com/game/playstation-2/god-of-war", "", 404)
+        with patch.object(main.requests, "get", return_value=missing) as get, patch.object(main, "pricing_throttle"):
+            self.assertIsNone(main.fetch_pricecharting_price_data("God of War", "PS2"))
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(get.call_args.args[0], "https://www.pricecharting.com/game/playstation-2/god-of-war")
+
+        challenge = provider_response("https://www.pricecharting.com/search-products", "Just a moment", 403)
+        with patch.object(main.requests, "get", return_value=challenge), patch.object(main, "pricing_throttle"):
+            with self.assertRaises(main.PricingProviderUnavailable):
+                main.find_pricecharting_product_candidates("God of War", "PlayStation 2")
+        self.assertFalse(main.pricing_provider_blocked("Games"))
+        with patch.object(main.requests, "get", return_value=challenge), patch.object(main, "pricing_throttle"):
+            with self.assertRaises(main.PricingProviderUnavailable) as caught:
+                main.pricing_get("https://www.pricecharting.com/game/playstation-2/ico")
+        self.assertTrue(caught.exception.challenged)
+        self.assertIn("Price & edition", caught.exception.detail)
+        self.assertTrue(main.pricing_provider_blocked("Games"))
+
+    def test_admin_chosen_product_url_allows_punctuation_and_title_differences(self):
+        url = "https://www.pricecharting.com/game/playstation-2/tony-hawk's-pro-skater-3"
+        page = '<h1 id="product_name">Tony Hawk 3 <a>Playstation 2</a></h1><td id="used_price"><span class="price">$9.00</span></td>'
+        with patch.object(main, "pricing_get", return_value=provider_response(url, page)):
+            title = "Tony Hawk's Pro Skater 3"
+            self.assertEqual(main.fetch_pricecharting_public_product(url, title, "PS2", trusted=True)["loose"], 9.0)
+
+    def test_owned_edition_decides_which_price_counts(self):
+        raw = json.dumps({"average": {"loose": {"value": 5}, "cib": {"value": 12}, "new": {"value": 40}},
+                          "manual": {"new": 55}})
+        for title, owned, expected in [("Ico", None, 12), ("Ico [Disc Only]", None, 5), ("Ico", "new", 55)]:
+            self.assertEqual(main.collection_value(raw, "Games", title, None, owned), expected)
+        limited_only = json.dumps({"average": {"standard": {"value": None}, "limited": {"value": 30}}})
+        self.assertEqual(main.collection_value(limited_only, "Music", "Discovery"), 30)
+        self.assertEqual(main.collection_value(limited_only, "Music", "Discovery", None, "standard"), 0)
 
     def test_json_cents_and_html_dollars_have_correct_units(self):
         self.assertEqual(main.parse_pricecharting_price(2722), 27.22)

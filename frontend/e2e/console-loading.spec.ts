@@ -44,13 +44,13 @@ for (const { failure, width } of [
         ? page.locator('.console-header-state--idle .console-header-count-copy')
         : page.locator('.console-header-inline-count');
       await expect(idleCount).toHaveText('LOADING COLLECTION...');
-      await expect(page.getByRole('button', { name: 'CIB TOTAL LOADING' })).toBeVisible();
+      await expect(page.getByRole('button', { name: 'EST. VALUE LOADING' })).toBeVisible();
 
       releaseFirst();
       const retry = page.getByRole('button', { name: 'Retry collection overview' });
       await expect(retry).toBeInViewport();
       await expect(idleCount).toHaveText('COLLECTION UNAVAILABLE');
-      await expect(page.getByRole('button', { name: 'CIB TOTAL UNAVAILABLE' })).toBeVisible();
+      await expect(page.getByRole('button', { name: 'EST. VALUE UNAVAILABLE' })).toBeVisible();
       await expect.poll(async () => {
         const [logo, toolbar, count, grid] = await Promise.all([
           page.locator('.console-hud .site-brand-logo').boundingBox(),
@@ -72,12 +72,12 @@ for (const { failure, width } of [
 
       await page.getByRole('button', { name: 'Show Console Wish List' }).click();
       await expect(idleCount).toHaveText('0 CONSOLES ON WISH LIST');
-      await expect(page.getByRole('button', { name: 'CIB TOTAL UNAVAILABLE' })).toBeVisible();
+      await expect(page.getByRole('button', { name: 'EST. VALUE UNAVAILABLE' })).toBeVisible();
       await expect(retry).toHaveCount(0);
       await page.getByRole('button', { name: 'Show Console Library' }).click();
       await retry.click();
       await expect(idleCount).toHaveText('2 GAMES IN LIBRARY');
-      await expect(page.getByRole('button', { name: 'CIB TOTAL $45.00' })).toBeVisible();
+      await expect(page.getByRole('button', { name: 'EST. VALUE $45.00' })).toBeVisible();
       await expect(retry).toHaveCount(0);
       expect(attempts).toBe(2);
     } finally {
@@ -176,11 +176,11 @@ test('a stale overview failure does not replace a newer successful refresh', asy
     await expect.poll(() => page.evaluate(() => (window as Window & { overviewCancelled: boolean }).overviewCancelled)).toBe(true);
     await expect(page.locator('.admin-hub-card').first()).toBeVisible();
     await page.locator('.admin-panel .popup-close').click();
-    await expect(page.getByRole('button', { name: 'CIB TOTAL $45.00' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'EST. VALUE $45.00' })).toBeVisible();
     releaseFirst();
     await failedRequest;
     await expect(page.locator('.console-header-inline-count')).toHaveText('2 GAMES IN LIBRARY');
-    await expect(page.getByRole('button', { name: 'CIB TOTAL $45.00' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'EST. VALUE $45.00' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Retry collection overview' })).toHaveCount(0);
     expect(attempts).toBe(2);
   } finally {

@@ -624,6 +624,9 @@ for (const wishlist of [false, true]) {
     await page.locator('#admin-item-title').fill('Discovery');
     await page.locator('#admin-artist').fill('Daft Punk');
 
+    // Late suggestions shift the button, so wait for them before clicking it.
+    const suggestion = page.locator('.admin-title-suggestion', { hasText: 'Discovery' });
+    await expect(suggestion).toBeVisible();
     const manualRequest = page.waitForRequest('**/api/deezer/music-data');
     await page.getByRole('button', { name: 'Fetch Music Data' }).click();
     expect((await manualRequest).postDataJSON()).toEqual({
@@ -631,7 +634,6 @@ for (const wishlist of [false, true]) {
     });
 
     await page.locator('#admin-item-title').fill('Discovery ');
-    const suggestion = page.locator('.admin-title-suggestion', { hasText: 'Discovery' });
     await expect(suggestion).toBeVisible();
     const suggestionRequest = page.waitForRequest('**/api/deezer/music-data');
     await suggestion.click();
@@ -716,6 +718,146 @@ test('owned price refresh rejects another item and preserves the current item fi
     await expect(price).toContainText('$40.00');
     await expect(page.locator('.details-screen')).toContainText(title);
     await expect(page.locator('.details-screen')).not.toContainText('Unexpected Title');
+  } finally {
+    await page.request.delete(`/api/media/${id}`, { headers });
+  }
+});
+
+test('the edit tab sets the owned edition and a hand-entered price', async ({ page }) => {
+  const login = await page.request.post('/api/admin/login', { data: { password: 'test-admin-password' } });
+  const headers = { Authorization: `Bearer ${(await login.json()).token}` };
+  const title = 'Edition Price Album';
+  const created = await page.request.post('/api/media', { headers, data: {
+    title, category: 'Music', genre: 'Rock', artist: 'Test Artist',
+    price_data_json: '{"source":"discogs","average":{"standard":{"value":25},"limited":{"value":40}}}',
+  } });
+  expect(created.ok()).toBeTruthy();
+  const id = (await created.json()).id;
+  try {
+    await page.goto('/');
+    await page.locator('.boot-screen').press('Space');
+    await page.getByRole('button', { name: 'Music', exact: true }).click();
+    await page.locator('.admin-launch').click();
+    await page.locator('#admin-password').fill('test-admin-password');
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await expect(page.locator('.admin-hub-card').first()).toBeVisible();
+    await page.locator('.admin-panel .popup-close').click();
+    await page.getByRole('button', { name: `Open ${title}` }).click();
+    await page.locator('.details-screen').getByRole('button', { name: 'Edit', exact: true }).click();
+    await page.getByLabel('Edition I own').selectOption('repress');
+    await page.getByLabel('Repress price ($)').fill('18.5');
+    await page.locator('.admin-form').getByRole('button', { name: 'Save Changes' }).click();
+    await expect(page.locator('.admin-form')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Expand price details' }).click();
+    const price = page.locator('.details-price');
+    await expect(price).toContainText('Price you entered');
+    await expect(price.locator('.details-price-range')).toHaveText('$18.50');
+    const saved = (await (await page.request.get('/api/media')).json()).find((item: { id: number }) => item.id === id);
+    expect(saved.owned_edition).toBe('repress');
+    expect(JSON.parse(saved.price_data_json)).toMatchObject({
+      manual: { repress: 18.5 }, average: { standard: { value: 25 } },
+    });
+    const index = await (await page.request.get('/api/collection/index?category=Music')).json();
+    expect(JSON.stringify(index)).toContain('"priceValue":18.5');
+  } finally {
+    await page.request.delete(`/api/media/${id}`, { headers });
+  }
+});
+
+test('price history is charted per source and accepts logged prices, and wish list items keep an edition', async ({ page }) => {
+  const login = await page.request.post('/api/admin/login', { data: { password: 'test-admin-password' } });
+  const headers = { Authorization: `Bearer ${(await login.json()).token}` };
+  const title = 'Charted Price Album';
+  // Relative dates: prices older than a year are rejected.
+  const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+  const soldLine = new Date(Date.now() - 20 * 86_400_000)
+    .toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  const created = await page.request.post('/api/media', { headers, data: {
+    title, category: 'Music', genre: 'Rock', artist: 'Test Artist',
+    price_data_json: JSON.stringify({
+      source: 'discogs', average: { standard: { value: 25 } },
+      markets: { ebay: { fetched_at: `${daysAgo(3)}T00:00:00Z`, active: { standard: { value: 31, low: 20, count: 4 } }, sold: {} } },
+    }),
+  } });
+  expect(created.ok()).toBeTruthy();
+  const id = (await created.json()).id;
+  try {
+    await page.goto('/');
+    await page.locator('.boot-screen').press('Space');
+    await page.getByRole('button', { name: 'Music', exact: true }).click();
+    await page.locator('.admin-launch').click();
+    await page.locator('#admin-password').fill('test-admin-password');
+    await page.getByRole('button', { name: 'Log In' }).click();
+    await expect(page.locator('.admin-hub-card').first()).toBeVisible();
+    await page.locator('.admin-panel .popup-close').click();
+    await page.getByRole('button', { name: `Open ${title}` }).click();
+    await page.getByRole('button', { name: 'Expand price details' }).click();
+
+    await page.getByRole('tab', { name: 'eBay' }).click();
+    const panel = page.getByRole('tabpanel');
+    await expect(panel).toContainText('$31.00');
+    await expect(panel).toContainText('4 listings, from $20.00');
+    const form = page.getByRole('form', { name: 'Log a price' });
+    for (const [date, value] of [[daysAgo(60), '22'], [daysAgo(30), '28']]) {
+      await form.getByLabel('Price ($)').fill(value);
+      await form.getByLabel('Date').fill(date);
+      await form.getByRole('button', { name: 'Log price' }).click();
+      await expect(panel).toContainText(`$${value}.00`);
+    }
+    await expect(panel.locator('.price-chart circle')).toHaveCount(2);
+    await panel.getByLabel('Price type').selectOption('asking');
+    await expect(panel).toContainText('No prices match these filters.');
+    await panel.getByLabel('Price type').selectOption('');
+
+    await page.getByRole('tab', { name: 'Discogs' }).click();
+    await expect(panel.locator('.price-chart')).toHaveCount(0);
+    await page.getByRole('tab', { name: 'eBay' }).click();
+    await panel.getByText('Recorded prices (2)').click();
+    await panel.getByRole('button', { name: `Delete ${daysAgo(60)} Standard price` }).click();
+    await expect(panel.locator('.price-chart circle')).toHaveCount(1);
+
+    await expect(page.locator('.details-price-fetched')).toContainText('may be out of date');
+    await panel.getByText('Paste sold results').click();
+    await panel.getByLabel('Copied sold results').fill(
+      [`Sold  ${soldLine}`, 'Test Artist Charted Price Album Vinyl LP', 'Pre-Owned', '$40.00', '+$5.00 shipping'].join('\n'),
+    );
+    await panel.getByRole('button', { name: 'Save 1 price' }).click();
+    await expect(panel.locator('.price-chart circle')).toHaveCount(2);
+
+    await page.goto('/');
+    await page.locator('.boot-screen').press('Space');
+    await page.getByRole('button', { name: 'Music', exact: true }).click();
+    await page.getByRole('button', { name: 'Show Music Wish List' }).click();
+    await page.getByRole('button', { name: 'Add Album' }).click();
+    await page.locator('#admin-item-title').fill('Wished Pressing');
+    await page.locator('#admin-artist').fill('Test Artist');
+    await page.locator('#admin-music-genre').selectOption({ index: 1 });
+    await page.getByLabel('Edition I own').selectOption('limited');
+    await page.getByLabel('Limited price ($)').fill('44');
+    await page.locator('#admin-price-barcode').fill('0 12345-67890 5');
+    await page.locator('#admin-price-target').fill('50');
+    await page.locator('.admin-form').getByRole('button', { name: 'Create Wish List Item' }).click();
+    await expect.poll(async () => {
+      const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('ps2-music-wishlist-coordinated-v1') || '{}')
+        .synced?.find((entry: { item: { title?: string } | null }) => entry.item?.title === 'Wished Pressing')?.item);
+      if (!saved) return saved;
+      const prices = JSON.parse(saved.price_data_json);
+      return [saved.owned_edition, prices.manual.limited, prices.barcode, prices.target];
+    }).toEqual(['limited', 44, '012345678905', 50]);
+    await expect(page.getByRole('button', { name: 'Open Wished Pressing' }).locator('.library-target-badge')).toBeVisible();
+
+    await page.goto('/');
+    await page.locator('.boot-screen').press('Space');
+    await page.getByRole('button', { name: 'Music', exact: true }).click();
+    await page.locator('.admin-launch').click();
+    await page.getByRole('button', { name: /Fetch Tools/ }).click();
+    await expect(page.getByRole('button', { name: 'Fetch Out of Date' }).first()).toBeVisible();
+    await expect(page.locator('.fetch-tool-stale').last()).toContainText('older than 30 days');
+    await page.getByRole('button', { name: 'Show value over time' }).click();
+    await expect(page.getByRole('img', { name: 'Collection value over time' })).toBeVisible();
+    const download = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Export price history (CSV)' }).click();
+    expect((await download).suggestedFilename()).toBe('price-history.csv');
   } finally {
     await page.request.delete(`/api/media/${id}`, { headers });
   }

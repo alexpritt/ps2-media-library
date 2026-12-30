@@ -80,8 +80,11 @@ test('browser back cancels an in-flight screen transition', async ({ page }) => 
   await page.getByRole('button', { name: 'Games', exact: true }).click();
   await expect(page.locator('.console-screen')).toBeVisible();
   await expect(page.locator('.ps2-screen.transitioning')).toHaveCount(0);
-  await page.getByRole('button', { name: 'Select PlayStation 2' }).click();
-  await page.goBack();
+  // Go back in the same task so a slow runner cannot finish the transition first.
+  await page.getByRole('button', { name: 'Select PlayStation 2' }).evaluate((button: HTMLButtonElement) => {
+    button.click();
+    history.back();
+  });
   await expect(page.locator('.boot-screen')).toBeVisible();
   await page.waitForTimeout(900);
   await expect.poll(() => page.evaluate(() => history.state.stage)).toBe('boot');

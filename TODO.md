@@ -13,6 +13,12 @@ collection without approval.
 - [ ] Verify real pressing artwork and asking prices through the Fly.io backend using the configured `DISCOGS_USER_TOKEN`; no paid subscription is required by this adapter. The Fly.io health endpoint returned `ok` on December 29, but the collection overview returned HTTP 503 and the release API requires an admin session; this session did not access the credential or have an accessible authenticated browser session.
 - [x] Broaden fixture-backed PriceCharting title/platform/edition coverage across PS2 and PS3; mismatched platform and edition cases are rejected.
 - [ ] Verify additional real public PriceCharting product pages after provider refusals clear; a read-only God of War II product-page check returned HTTP 403 again on December 29, so no further requests were attempted.
+- [x] Add owned-edition selection and hand-entered prices to owned and wish-list editing; show the owned copy's value and use it in totals.
+- [x] Add official eBay API pricing, Discogs suggestions, and per-source price history with a filterable chart.
+- [x] Add barcode matching, out-of-date refresh, provider status, listing exclusions, wish-list targets, collection value chart, CSV export, pasted sold prices and one-year price cleanup.
+- [ ] Before deploying this pricing change, back up the database (`backend/backup_database.py`; the weekly workflow is not enabled): migrations 16–18 add `owned_edition`, price history and value snapshots, and an older backend will refuse the migrated database. Deploy the backend before the frontend.
+- [ ] Create eBay production keys once the developer account is approved and set `EBAY_CLIENT_ID` / `EBAY_CLIENT_SECRET` on Fly.io; request Marketplace Insights access for sold prices. Verify live results, which are so far tested only against mocked responses.
+- [ ] After deploying, verify Discogs edition estimates and price suggestions against a few known pressings.
 - [x] Make album Fetch Tools use a selected pressing for owned and wish-list items, guard unselected edition artwork/dates, and surface successful partial-provider status notes.
 - [x] Preserve selected-release details and report unavailable artwork when Cover Art Archive times out or refuses requests.
 - [x] Include factual Discogs release notes when supplied by the selected-release API, with explicit source attribution and no generated prose.

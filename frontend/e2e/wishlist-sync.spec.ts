@@ -168,7 +168,7 @@ for (const kind of ['games', 'music'] as const) {
       route.fulfill({ json: { status: 'applied', item: route.request().postDataJSON().item } }));
     await page.route('**/api/pricing/fetch/987', route => route.fulfill({ json: owned[0] }));
     const price = '{"value":25}';
-    await page.route(`**/api/pricing/${kind === 'games' ? 'game' : 'music'}-data`, route =>
+    await page.route('**/api/pricing/fetch-wishlist', route =>
       route.fulfill({ json: { price_data_json: price } }));
 
     const overviewLoaded = page.waitForResponse('**/api/collection/overview');
@@ -203,7 +203,7 @@ for (const kind of ['games', 'music'] as const) {
     let release = () => {};
     let requested = false;
     const gate = new Promise<void>(resolve => { release = resolve; });
-    await page.route(`**/api/pricing/${kind === 'games' ? 'game' : 'music'}-data`, async route => {
+    await page.route('**/api/pricing/fetch-wishlist', async route => {
       requested = true;
       await gate;
       await route.fulfill({ json: { price_data_json: '{"value":25}' } });
@@ -246,7 +246,7 @@ test('fetch tools report a stopped wish-list job when the session expires', asyn
     title: 'Wishlist Fetch Target', category: 'Music', artist: 'Artist', genre: 'Rock',
   }])));
   await page.route('**/api/media', route => route.fulfill({ json: [] }));
-  await page.route('**/api/pricing/music-data', route => route.fulfill({ status: 401 }));
+  await page.route('**/api/pricing/fetch-wishlist', route => route.fulfill({ status: 401 }));
 
   const overviewLoaded = page.waitForResponse('**/api/collection/overview');
   await page.goto('/');
@@ -269,7 +269,7 @@ test('fetch tools report invalid wish-list responses instead of claiming no upda
     title: 'Wishlist Fetch Target', category: 'Music', artist: 'Artist', genre: 'Rock',
   }])));
   await page.route('**/api/media', route => route.fulfill({ json: [] }));
-  await page.route('**/api/pricing/music-data', route => route.fulfill({ status: 200, body: 'not JSON' }));
+  await page.route('**/api/pricing/fetch-wishlist', route => route.fulfill({ status: 200, body: 'not JSON' }));
 
   const overviewLoaded = page.waitForResponse('**/api/collection/overview');
   await page.goto('/');
@@ -334,7 +334,7 @@ for (const action of ['cancel', 'close'] as const) {
     let release = () => {};
     let requested = false;
     const gate = new Promise<void>(resolve => { release = resolve; });
-    await page.route('**/api/pricing/music-data', async route => {
+    await page.route('**/api/pricing/fetch-wishlist', async route => {
       requested = true;
       await gate;
       await route.fulfill({ json: { price_data_json: '{"value":25}' } });
@@ -1135,7 +1135,7 @@ test('cancelling fetch tools while waiting for a browser lock does not save the 
   const item = { wishlistId: 'locked-fetch', wishlistKind: 'music', id: -1, title: 'Locked Album', category: 'Music', artist: 'Artist', genre: 'Rock' };
   await page.addInitScript(item => localStorage.setItem('ps2-music-wishlist', JSON.stringify([item])), item);
   await page.route('**/api/media', route => route.fulfill({ json: [] }));
-  await page.route('**/api/pricing/music-data', route => route.fulfill({ json: { price_data_json: '{"value":25}' } }));
+  await page.route('**/api/pricing/fetch-wishlist', route => route.fulfill({ json: { price_data_json: '{"value":25}' } }));
   await openGameWishlistManager(page);
   await page.evaluate(() => {
     let release = () => {};

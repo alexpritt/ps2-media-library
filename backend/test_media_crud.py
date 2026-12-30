@@ -140,7 +140,7 @@ def test_collection_overview_counts_games_and_matches_price_rules_without_metada
     ('{"average":{"cib":{"value":9007199254740993}}}', "Games", 9007199254740992.0),
 ])
 def test_collection_price_index_uses_browser_number_rules(raw_price, category, expected):
-    assert main.collection.parse_collection_price(raw_price, category) == expected
+    assert main.collection.collection_value(raw_price, category) == expected
 
 
 def test_collection_index_and_requested_page_preserve_search_data_without_bulk_details(tmp_path):

@@ -2,6 +2,7 @@ from pathlib import Path
 from typing import Dict, Iterator, List, Literal, Optional, Tuple, Union
 from difflib import SequenceMatcher
 import base64
+import csv
 import io
 import json
 import logging
@@ -28,7 +29,13 @@ from sqlalchemy import text
 from sqlmodel import Field, Session, SQLModel, create_engine, select
 import admin_auth
 import collection
+import ebay_market
 from collection import MediaItem, MediaPage
+from price_editions import EDITIONS, collection_value, excluded_listings, item_barcode, parse_price_data
+from price_history import (
+    CollectionValueSnapshot, PriceHistory, delete_price_history, log_price_points, move_price_history,
+    purge_old_price_data, record_fetched_prices, retention_cutoff, snapshot_collection_value,
+)
 from music_releases import fetch_release, search_releases
 
 DATABASE_PATH = Path(os.getenv("DATABASE_PATH", str(Path(__file__).parent / "media.db")))
@@ -85,7 +92,24 @@ PRICE_MIN_REQUEST_INTERVAL = max(1.0, env_float("PRICE_MIN_REQUEST_INTERVAL", de
 PRICE_REFRESH_INTERVAL_SECONDS = max(3600.0, env_float("PRICE_REFRESH_INTERVAL_SECONDS", default=21600.0))
 PRICE_REFRESH_BATCH_SIZE = max(1, int(env_float("PRICE_REFRESH_BATCH_SIZE", default=5.0)))
 PRICE_REFRESH_DUE_DAYS = max(28, int(env_float("PRICE_REFRESH_DUE_DAYS", default=30.0)))
+# PriceCharting challenges automated clients, so unattended game lookups are opt-in.
+PRICE_AUTO_REFRESH_GAMES = env_flag("PRICE_AUTO_REFRESH_GAMES", default=False)
+PRICECHARTING_PLATFORM_ALIASES = {
+    "ps1": "playstation",
+    "ps2": "playstation-2",
+    "ps3": "playstation-3",
+    "ps4": "playstation-4",
+    "ps5": "playstation-5",
+}
 DISCOGS_USER_TOKEN = (os.getenv("DISCOGS_USER_TOKEN") or "").strip()
+EBAY_CLIENT_ID = (os.getenv("EBAY_CLIENT_ID") or "").strip()
+EBAY_CLIENT_SECRET = (os.getenv("EBAY_CLIENT_SECRET") or "").strip()
+# Sold prices need eBay's separate approval for the Marketplace Insights API.
+EBAY_INSIGHTS_ENABLED = env_flag("EBAY_INSIGHTS_ENABLED", default=False)
+EBAY_DAILY_CALL_LIMIT = max(1, int(env_float("EBAY_DAILY_CALL_LIMIT", default=1000.0)))
+PRICE_HISTORY_PUBLIC = env_flag("PRICE_HISTORY_PUBLIC", default=False)
+# Off: the chart keeps only prices you log yourself, nothing returned by eBay or Discogs.
+PRICE_HISTORY_RECORD_API = env_flag("PRICE_HISTORY_RECORD_API", default=True)
 
 IGDB_CLIENT_ID = (os.getenv("IGDB_CLIENT_ID") or "").strip()
 IGDB_CLIENT_SECRET = (os.getenv("IGDB_CLIENT_SECRET") or "").strip()
@@ -120,6 +144,9 @@ _pricing_get_lock = threading.Lock()
 _pricing_response_cache: OrderedDict = OrderedDict()
 _pricing_blocked_until: Dict[str, float] = {}
 _pricing_blocked_lock = threading.Lock()
+_ebay_tokens: Dict[str, Tuple[str, float]] = {}
+_ebay_calls: Dict[str, int] = {}
+_discogs_suggestions_off_until = 0.0
 _pricing_refresh_lock = threading.Lock()
 _pricing_refresh_cursor: Optional[int] = None
 _pricing_scheduler_started = False
@@ -788,6 +815,41 @@ class WishlistPriceFetchRequest(SQLModel):
     notes: Optional[str] = None
     product_url: Optional[str] = None
     release_id: Optional[int] = None
+    owned_edition: Optional[str] = None
+    price_data_json: Optional[str] = None
+    wishlist_id: Optional[str] = None
+
+
+class PriceHistoryEntry(SQLModel):
+    subject: str
+    source: Literal["ebay", "discogs", "other"]
+    kind: Literal["sold", "asking"]
+    edition: str
+    value: float
+    recorded_on: str
+    note: Optional[str] = None
+
+
+class LoggedPrice(SQLModel):
+    value: float
+    recorded_on: str
+
+
+class PriceHistoryBatch(SQLModel):
+    subject: str
+    source: Literal["ebay", "discogs", "other"]
+    kind: Literal["sold", "asking"]
+    edition: str
+    points: List[LoggedPrice]
+    note: Optional[str] = None
+
+
+class EbayListingsRequest(SQLModel):
+    title: str
+    category: str
+    platform: Optional[str] = None
+    artist: Optional[str] = None
+    price_data_json: Optional[str] = None
 
 
 class GameSystem(SQLModel, table=True):
@@ -841,6 +903,7 @@ class WishlistGame(SQLModel, table=True):
     star_rating: Optional[int] = None
     price_data_json: Optional[str] = None
     price_last_fetched_at: Optional[str] = None
+    owned_edition: Optional[str] = None
     sort_order: int = Field(default=0)
 
 
@@ -1139,6 +1202,29 @@ def ensure_media_share_link_table() -> None:
         MediaShareLink.__table__.create(connection, checkfirst=True)
 
 
+def ensure_owned_edition_column() -> None:
+    with engine.begin() as connection:
+        connection.execute(text("BEGIN IMMEDIATE"))
+        columns = connection.execute(text("PRAGMA table_info(mediaitem)")).fetchall()
+        if "owned_edition" not in {column[1] for column in columns}:
+            connection.execute(text("ALTER TABLE mediaitem ADD COLUMN owned_edition VARCHAR"))
+
+
+def ensure_price_history_schema() -> None:
+    with engine.begin() as connection:
+        connection.execute(text("BEGIN IMMEDIATE"))
+        columns = connection.execute(text("PRAGMA table_info(wishlistgame)")).fetchall()
+        if "owned_edition" not in {column[1] for column in columns}:
+            connection.execute(text("ALTER TABLE wishlistgame ADD COLUMN owned_edition VARCHAR"))
+        PriceHistory.__table__.create(connection, checkfirst=True)
+
+
+def ensure_value_snapshot_schema() -> None:
+    with engine.begin() as connection:
+        connection.execute(text("BEGIN IMMEDIATE"))
+        CollectionValueSnapshot.__table__.create(connection, checkfirst=True)
+
+
 _migration_lock = threading.Lock()
 
 
@@ -1159,6 +1245,9 @@ def schema_migrations() -> tuple:
         (13, ensure_system_display_order_column),
         (14, ensure_synced_wishlist_table),
         (15, ensure_media_share_link_table),
+        (16, ensure_owned_edition_column),
+        (17, ensure_price_history_schema),
+        (18, ensure_value_snapshot_schema),
     )
 
 
@@ -2260,17 +2349,81 @@ def pricing_headers(extra: Optional[dict] = None, url: str = "") -> dict:
 
 
 class PricingProviderUnavailable(HTTPException):
-    pass
+    def __init__(self, status_code: int, detail: str, challenged: bool = False):
+        super().__init__(status_code=status_code, detail=detail)
+        # A refusal that waiting a few minutes will not clear.
+        self.challenged = challenged
+
+
+def pricing_block_key(url: str) -> str:
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    # A refused search page must not stop direct product lookups.
+    if parsed.path == "/search-products":
+        return f"{host}/search-products"
+    # Both need extra account setup, so their refusals must not stop ordinary lookups.
+    for optional in ("price_suggestions", "marketplace_insights"):
+        if optional in parsed.path:
+            return f"{host}/{optional}"
+    return host
+
+
+def pricing_refusal_message(host: str, seconds: float, challenged: bool) -> str:
+    minutes = max(1, int((seconds + 59) // 60))
+    if host == "www.pricecharting.com" and challenged:
+        return (
+            "PriceCharting is blocking automated lookups. Open the listing in your browser and enter the price "
+            f"under Edit > Price & edition. Automatic lookups pause for {minutes} more minute(s)."
+        )
+    return f"{host} is temporarily unavailable or rate-limited. Wait {minutes} minute(s) before retrying."
 
 
 def pricing_provider_blocked(category: str) -> bool:
-    host = {"Games": "www.pricecharting.com", "Music": "api.discogs.com"}.get(category)
+    if category == "Games":
+        hosts = ["api.ebay.com" if ebay_configured() else "www.pricecharting.com"]
+    elif category == "Music":
+        hosts = ["api.ebay.com"] if ebay_configured() else []
+        if DISCOGS_USER_TOKEN or not hosts:
+            hosts.append("api.discogs.com")
+    else:
+        return False
+    now = time.monotonic()
     with _pricing_blocked_lock:
-        return bool(host and time.monotonic() < _pricing_blocked_until.get(host, 0))
+        return all(now < _pricing_blocked_until.get(host, 0) for host in hosts)
 
 
-def pricing_get(url: str, params: Optional[dict] = None, timeout: int = 25) -> requests.Response:
+def ebay_configured() -> bool:
+    return bool(EBAY_CLIENT_ID and EBAY_CLIENT_SECRET)
+
+
+def ebay_access_token(scope: str) -> str:
+    cached = _ebay_tokens.get(scope)
+    if cached and time.monotonic() < cached[1]:
+        return cached[0]
+    try:
+        response = requests.post(
+            "https://api.ebay.com/identity/v1/oauth2/token",
+            auth=(EBAY_CLIENT_ID, EBAY_CLIENT_SECRET),
+            data={"grant_type": "client_credentials", "scope": scope},
+            timeout=20,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        token = str(payload["access_token"])
+        lifetime = float(payload.get("expires_in") or 7200)
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        reason = f" (HTTP {status})" if status else ""
+        raise HTTPException(status_code=502, detail=f"eBay rejected the API keys or is unavailable{reason}.") from exc
+    _ebay_tokens[scope] = (token, time.monotonic() + lifetime - 300)
+    return token
+
+
+def pricing_get(
+    url: str, params: Optional[dict] = None, timeout: int = 25, headers: Optional[dict] = None
+) -> requests.Response:
     host = urlparse(url).hostname or ""
+    block_key = pricing_block_key(url)
     key = (url, tuple(sorted((params or {}).items())))
     with _pricing_get_lock:
         now = time.monotonic()
@@ -2281,15 +2434,34 @@ def pricing_get(url: str, params: Optional[dict] = None, timeout: int = 25) -> r
         if host == "api.discogs.com" and not DISCOGS_USER_TOKEN:
             raise HTTPException(status_code=503, detail="Discogs requires a personal access token. Configure DISCOGS_USER_TOKEN on the backend; do not enter it into item forms.")
         with _pricing_blocked_lock:
-            blocked = now < _pricing_blocked_until.get(host, 0)
-        if blocked:
-            raise PricingProviderUnavailable(status_code=503, detail=f"{host} is temporarily unavailable or rate-limited. Wait five minutes before retrying.")
+            blocked_until = _pricing_blocked_until.get(block_key, 0)
+        if now < blocked_until:
+            # Only a PriceCharting challenge is given a cooldown longer than five minutes.
+            challenged = host == "www.pricecharting.com" and blocked_until - now > 300
+            raise PricingProviderUnavailable(
+                status_code=503, detail=pricing_refusal_message(host, blocked_until - now, challenged),
+                challenged=challenged,
+            )
+        if host == "api.ebay.com":
+            today = utc_now().strftime("%Y-%m-%d")
+            if _ebay_calls.get(today, 0) >= EBAY_DAILY_CALL_LIMIT:
+                raise PricingProviderUnavailable(
+                    status_code=503, detail="Today's eBay lookup limit is used up. Try again tomorrow.",
+                )
+            _ebay_calls[today] = _ebay_calls.get(today, 0) + 1
         pricing_throttle()
-        with requests.get(url, params=params, headers=pricing_headers(url=url), timeout=timeout, stream=True) as response:
+        with requests.get(url, params=params, headers=pricing_headers(headers, url=url), timeout=timeout, stream=True) as response:
             if response.status_code in {401, 403, 429, 503}:
+                challenged = host == "www.pricecharting.com" and response.status_code == 403
+                cooldown = 3600 if challenged else 300
                 with _pricing_blocked_lock:
-                    _pricing_blocked_until[host] = time.monotonic() + 300
-                raise PricingProviderUnavailable(status_code=503, detail=f"{host} refused the request ({response.status_code}). No challenge bypass or automatic retry was attempted.")
+                    _pricing_blocked_until[block_key] = time.monotonic() + cooldown
+                raise PricingProviderUnavailable(
+                    status_code=503,
+                    detail=f"{pricing_refusal_message(host, cooldown, challenged)} "
+                    f"(HTTP {response.status_code}; no bypass or automatic retry was attempted.)",
+                    challenged=challenged,
+                )
             response.raise_for_status()
             content = io.BytesIO()
             for chunk in response.iter_content(chunk_size=65536):
@@ -2459,16 +2631,6 @@ def find_pricecharting_product_candidates(title: str, platform: str, limit: int 
     return [entry[1] for entry in candidates[:limit]]
 
 
-def find_pricecharting_product_match(title: str, platform: str) -> Optional[dict]:
-    candidates = find_pricecharting_product_candidates(title, platform, limit=1)
-    return candidates[0] if candidates else None
-
-
-def find_pricecharting_product_url(title: str, platform: str) -> Optional[str]:
-    match = find_pricecharting_product_match(title, platform)
-    return match.get("url") if match else None
-
-
 def format_pricecharting_match(match: dict) -> dict:
     """Format a single PriceCharting product match into the standard price_data shape."""
     loose_price = match.get("loose") if isinstance(match.get("loose"), (float, int)) else None
@@ -2492,19 +2654,25 @@ def format_pricecharting_match(match: dict) -> dict:
 
 
 def fetch_pricecharting_price_data(title: str, platform: str) -> Optional[dict]:
+    """Automatic lookup: one request for the expected product page.
+
+    Search is not used here; it is only attempted when the admin asks for alternatives.
+    """
     lookup_title = re.sub(r"\s*\[disc only\]\s*$", "", title, flags=re.IGNORECASE).strip()
-    direct_url = f"https://www.pricecharting.com/game/{pricecharting_slugify(platform)}/{pricecharting_slugify(lookup_title)}"
+    platform_slug = pricecharting_platform_slug(platform)
+    direct_url = f"https://www.pricecharting.com/game/{platform_slug}/{pricecharting_slugify(lookup_title)}"
     try:
         match = fetch_pricecharting_public_product(direct_url, title, platform)
     except requests.HTTPError as exc:
         if exc.response is None or exc.response.status_code != 404:
             raise
         match = None
-    if not match:
-        match = find_pricecharting_product_match(title, platform)
-    if not match:
-        return None
-    return format_pricecharting_match(match)
+    return format_pricecharting_match(match) if match else None
+
+
+def pricecharting_platform_slug(platform: str) -> str:
+    slug = pricecharting_slugify(platform)
+    return PRICECHARTING_PLATFORM_ALIASES.get(slug, slug)
 
 
 def parse_pricecharting_price(value) -> Optional[float]:
@@ -2515,9 +2683,13 @@ def parse_pricecharting_price(value) -> Optional[float]:
     return parse_money(str(value))
 
 
-def fetch_pricecharting_public_product(product_url: str, title: str, platform: str) -> Optional[dict]:
+def fetch_pricecharting_public_product(
+    product_url: str, title: str, platform: str, trusted: bool = False
+) -> Optional[dict]:
+    """Read one public product page. A trusted URL was chosen by the admin, so only the platform is checked."""
     parsed = urlparse(product_url)
-    if parsed.scheme != "https" or parsed.netloc != "www.pricecharting.com" or not re.fullmatch(r"/game/[a-z0-9-]+/[a-z0-9-]+/?", parsed.path):
+    segment = r"[A-Za-z0-9%][A-Za-z0-9%'&()!,.+:_-]*"
+    if parsed.scheme != "https" or parsed.netloc != "www.pricecharting.com" or not re.fullmatch(rf"/game/{segment}/{segment}/?", parsed.path):
         raise HTTPException(status_code=400, detail="Select an HTTPS PriceCharting game product URL.")
     response = pricing_get(f"https://www.pricecharting.com{parsed.path}")
     soup = BeautifulSoup(response.text, "html.parser")
@@ -2527,14 +2699,15 @@ def fetch_pricecharting_public_product(product_url: str, title: str, platform: s
         raise HTTPException(status_code=502, detail="PriceCharting did not return a readable product page.")
     candidate_title = heading.get_text(" ", strip=True).removesuffix(console.get_text(" ", strip=True)).strip()
     candidate_platform = console.get_text(" ", strip=True)
-    if normalize_launchbox_key(platform) not in normalize_launchbox_key(candidate_platform):
+    if normalize_launchbox_key(pricecharting_platform_slug(platform)) not in normalize_launchbox_key(candidate_platform):
         return None
-    if re.findall(r"\b\d+\b", normalize_launchbox_match_title(title)) != re.findall(r"\b\d+\b", normalize_launchbox_match_title(candidate_title)):
-        return None
-    if _title_has_edition_term(normalize_title_for_match(title)) != _title_has_edition_term(normalize_title_for_match(candidate_title)):
-        return None
-    if score_pricecharting_candidate(candidate_title, candidate_platform, title, platform) < 50:
-        return None
+    if not trusted:
+        if re.findall(r"\b\d+\b", normalize_launchbox_match_title(title)) != re.findall(r"\b\d+\b", normalize_launchbox_match_title(candidate_title)):
+            return None
+        if _title_has_edition_term(normalize_title_for_match(title)) != _title_has_edition_term(normalize_title_for_match(candidate_title)):
+            return None
+        if score_pricecharting_candidate(candidate_title, candidate_platform, title, platform) < 50:
+            return None
     prices = {}
     for field, selector in (("loose", "#used_price .price"), ("complete", "#complete_price .price"), ("new", "#new_price .price")):
         element = soup.select_one(selector)
@@ -2567,6 +2740,7 @@ def score_discogs_release(result: dict, artist: str, album: str) -> int:
 def discogs_release_is_limited(result: dict) -> bool:
     formats = result.get("formats") if isinstance(result, dict) else None
     haystack_parts: List[str] = []
+    variant_text: List[str] = []
 
     if isinstance(formats, list):
         for fmt in formats:
@@ -2579,6 +2753,7 @@ def discogs_release_is_limited(result: dict) -> bool:
                 haystack_parts.append(name)
             if isinstance(text, str):
                 haystack_parts.append(text)
+                variant_text.append(text)
             for desc in descriptions:
                 if isinstance(desc, str):
                     haystack_parts.append(desc)
@@ -2589,7 +2764,7 @@ def discogs_release_is_limited(result: dict) -> bool:
 
     haystack = normalize_title_for_match(" ".join(haystack_parts))
     limited_terms = [
-        "limited edition",
+        "limited",
         "numbered",
         "record store day",
         "color",
@@ -2598,7 +2773,23 @@ def discogs_release_is_limited(result: dict) -> bool:
         "picture disc",
         "box set",
     ]
-    return any(term in haystack for term in limited_terms)
+    if any(term in haystack for term in limited_terms):
+        return True
+    # Discogs records vinyl colour variants as free text, for example "Blue Translucent".
+    return bool(re.search(
+        r"\b(clear|marbled?|translucent|transparent|red|blue|green|yellow|orange|purple|pink|white|gold|silver|smoke)\b",
+        normalize_title_for_match(" ".join(variant_text)),
+    ))
+
+
+def classify_discogs_edition(result: dict) -> str:
+    if discogs_release_is_limited(result):
+        return "limited"
+    words = [str(entry) for entry in result.get("format", [])] if isinstance(result.get("format"), list) else []
+    for fmt in result.get("formats") or []:
+        if isinstance(fmt, dict):
+            words += [str(entry) for entry in fmt.get("descriptions") or []] + [str(fmt.get("text") or "")]
+    return "repress" if re.search(r"\b(repress|reissue)\b", " ".join(words), re.IGNORECASE) else "standard"
 
 
 def discogs_release_url(result: dict) -> Optional[str]:
@@ -2668,33 +2859,25 @@ def search_discogs_release_candidates(album: str, artist: str, limit: int = 8) -
     return candidates
 
 
-def _format_discogs_single_release_price(price_value: float, is_limited: bool, link: Optional[str]) -> dict:
-    link_with_anchor = f"{link}#marketplace" if link else None
+def _format_discogs_single_release_price(price_value: float, edition: str, link: str, release_id: int) -> dict:
+    link_with_anchor = f"{link}#marketplace"
+    averages = {name: {"value": None, "url": None} for name in EDITIONS["Music"]}
+    averages[edition] = {"value": price_value, "url": link_with_anchor}
     return {
         "kind": "music",
         "source": "discogs",
         "price_basis": "asking",
         "source_url": link_with_anchor,
-        "average": {
-            "standard": {"value": price_value if not is_limited else None, "url": link_with_anchor if not is_limited else None},
-            "limited": {"value": price_value if is_limited else None, "url": link_with_anchor if is_limited else None},
-        },
+        "release_id": release_id,
+        "matched_edition": edition,
+        "average": averages,
         "average_change_percent": None,
         "sold_range": None,
         "sold_range_by_condition": {},
     }
 
 
-def fetch_discogs_release_price_data(release_id: int) -> Optional[dict]:
-    """Fetch price data for one explicitly-chosen Discogs release (picker selection)."""
-    try:
-        release_response = pricing_get(f"https://api.discogs.com/releases/{release_id}")
-        release_payload = release_response.json() if release_response.content else {}
-    except HTTPException:
-        raise
-    except (requests.RequestException, ValueError) as exc:
-        raise HTTPException(status_code=502, detail=f"Discogs release details failed: {exc}") from exc
-
+def fetch_discogs_lowest_price(release_id: int) -> Optional[float]:
     try:
         stats_response = pricing_get(f"https://api.discogs.com/marketplace/stats/{release_id}", params={"curr_abbr": "USD"})
         stats_payload = stats_response.json() if stats_response.content else {}
@@ -2709,47 +2892,97 @@ def fetch_discogs_release_price_data(release_id: int) -> Optional[dict]:
         return None
     if lowest.get("currency") not in {None, "USD"}:
         raise HTTPException(status_code=502, detail="Discogs did not supply pricing in USD.")
-
-    price_value = float(lowest_price)
-    is_limited = discogs_release_is_limited(release_payload) if isinstance(release_payload, dict) else False
-    link = discogs_release_url(release_payload) if isinstance(release_payload, dict) else None
-    link = link or f"https://www.discogs.com/release/{release_id}"
-    return _format_discogs_single_release_price(price_value, is_limited, link)
+    return float(lowest_price)
 
 
-def fetch_discogs_price_data(album: str, artist: str) -> Optional[dict]:
-    search_url = "https://api.discogs.com/database/search"
+def fetch_discogs_release_price_data(release_id: int) -> Optional[dict]:
+    """Fetch price data for one explicitly-chosen Discogs release (picker selection)."""
     try:
-        response = pricing_get(
-            search_url,
-            params={
-                "release_title": metadata_lookup_title(album),
-                "artist": artist,
-                "type": "release",
-                "format": "Vinyl",
-                "per_page": 25,
-                "page": 1,
-            },
-        )
-        payload = response.json() if response.content else {}
+        release_response = pricing_get(f"https://api.discogs.com/releases/{release_id}")
+        release_payload = release_response.json() if release_response.content else {}
     except HTTPException:
         raise
-    except requests.RequestException as exc:
-        raise HTTPException(status_code=502, detail=f"Discogs price search failed: {exc}") from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=502, detail="Discogs returned unreadable search data.") from exc
+    except (requests.RequestException, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"Discogs release details failed: {exc}") from exc
 
-    results = payload.get("results") if isinstance(payload, dict) else []
-    if not isinstance(results, list) or not results:
+    price_value = fetch_discogs_lowest_price(release_id)
+    if price_value is None:
+        return None
+    edition = classify_discogs_edition(release_payload) if isinstance(release_payload, dict) else "standard"
+    link = discogs_release_url(release_payload) if isinstance(release_payload, dict) else None
+    link = link or f"https://www.discogs.com/release/{release_id}"
+    return _format_discogs_single_release_price(price_value, edition, link, release_id)
+
+
+def fetch_discogs_price_data(album: str, artist: str, barcode: Optional[str] = None) -> Optional[dict]:
+    """Estimate each edition from the most-collected matching vinyl pressing.
+
+    Uses one search plus at most one marketplace lookup per edition.
+    """
+    target = metadata_lookup_title(album)
+    query = {"release_title": target, "artist": artist, "type": "release", "format": "Vinyl", "per_page": 25, "page": 1}
+    searches = [query]
+    if barcode:
+        searches.insert(0, {"barcode": barcode, "type": "release", "format": "Vinyl", "per_page": 25, "page": 1})
+
+    matches: List[dict] = []
+    for params in searches:
+        try:
+            response = pricing_get("https://api.discogs.com/database/search", params=params)
+            payload = response.json() if response.content else {}
+        except HTTPException:
+            raise
+        except requests.RequestException as exc:
+            raise HTTPException(status_code=502, detail=f"Discogs price search failed: {exc}") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail="Discogs returned unreadable search data.") from exc
+        results = payload.get("results") if isinstance(payload, dict) else []
+        matches = [
+            entry for entry in results or []
+            if isinstance(entry, dict) and isinstance(entry.get("id"), int)
+            and score_discogs_release(entry, artist, target) >= 80
+        ]
+        # Scoring accepts substrings ("Dark" in "Dark Side"), so require the same album name.
+        wanted = normalize_title_for_match(target)
+        matches = [
+            entry for entry in matches
+            if normalize_title_for_match(re.sub(r"\s*[\(\[][^\)\]]*[\)\]]\s*$", "", entry["title"].partition(" - ")[2])) == wanted
+        ]
+        if matches:
+            break
+
+    def collectors(entry: dict) -> int:
+        community = entry.get("community")
+        return community.get("have") or 0 if isinstance(community, dict) else 0
+
+    representatives: Dict[str, dict] = {}
+    for entry in sorted(matches, key=collectors, reverse=True):
+        representatives.setdefault(classify_discogs_edition(entry), entry)
+
+    averages = {edition: {"value": None, "url": None} for edition in EDITIONS["Music"]}
+    releases = {}
+    for edition, entry in representatives.items():
+        value = fetch_discogs_lowest_price(entry["id"])
+        if value is None:
+            continue
+        url = f"{discogs_release_url(entry)}#marketplace"
+        averages[edition] = {"value": value, "url": url}
+        releases[edition] = {"release_id": entry["id"], "title": entry["title"], "year": parse_optional_int(entry.get("year"))}
+    if not releases:
         return None
 
-    matches = [entry for entry in results if isinstance(entry, dict) and score_discogs_release(entry, artist, metadata_lookup_title(album)) >= 80]
-    if not matches:
-        return None
-    if len(matches) > 1:
-        raise HTTPException(status_code=409, detail="Multiple vinyl pressings match. Use Show Alternatives to choose your exact release before fetching its asking price.")
-    release_id = matches[0].get("id")
-    return fetch_discogs_release_price_data(release_id) if isinstance(release_id, int) else None
+    return {
+        "kind": "music",
+        "source": "discogs",
+        "price_basis": "asking",
+        "estimate": True,
+        "source_url": next(averages[edition]["url"] for edition in releases),
+        "average": averages,
+        "releases": releases,
+        "average_change_percent": None,
+        "sold_range": None,
+        "sold_range_by_condition": {},
+    }
 
 
 def fetch_discogs_music_art_option_urls(album: str, artist: str) -> List[str]:
@@ -2873,30 +3106,280 @@ def fetch_deezer_music_art_option_urls(album: str, artist: str) -> List[str]:
     return options
 
 
-def fetch_price_data_for_item(item: MediaItem) -> Optional[dict]:
+def price_pin_identity(item: MediaItem) -> str:
+    owner = item.artist if item.category == "Music" else item.platform
+    return f"{(item.title or '').strip().lower()}|{(owner or '').strip().lower()}"
+
+
+def remembered_price_source(item: MediaItem, key: str):
+    """The listing the admin picked earlier, unless the item has since been renamed."""
+    data = parse_price_data(item.price_data_json)
+    return data.get(key) if data.get("pinned_for") == price_pin_identity(item) else None
+
+
+def fetch_catalog_price_data(item: MediaItem) -> Optional[dict]:
+    """PriceCharting for games, Discogs for music."""
     if item.category == "Games":
         platform = (item.platform or "").strip()
         if not platform:
             return None
+        pinned_url = remembered_price_source(item, "pinned_url")
+        if isinstance(pinned_url, str):
+            match = fetch_pricecharting_public_product(pinned_url, item.title, platform, trusted=True)
+            return format_pricecharting_match(match) if match else None
         return fetch_pricecharting_price_data(item.title, platform)
     if item.category == "Music":
         artist = (item.artist or "").strip()
         if not artist:
             return None
         selected = selected_music_release(item.notes)
-        if selected:
-            if selected[0] != "discogs":
-                raise HTTPException(status_code=409, detail="This item has a selected MusicBrainz pressing. Choose its matching Discogs release explicitly for pricing.")
+        if selected and selected[0] == "discogs":
             return fetch_discogs_release_price_data(int(selected[1]))
+        pinned_release = remembered_price_source(item, "pinned_release_id")
+        if isinstance(pinned_release, int):
+            return fetch_discogs_release_price_data(pinned_release)
+        saved_barcode = item_barcode(parse_price_data(item.price_data_json))
+        if saved_barcode:
+            return fetch_discogs_price_data(item.title, artist, saved_barcode)
+        barcode = re.search(r"(?im)^\s*Barcode:\s*([0-9][0-9 -]{6,})\s*$", item.notes or "")
+        if selected and barcode:
+            return fetch_discogs_price_data(item.title, artist, re.sub(r"\D", "", barcode.group(1)))
         return fetch_discogs_price_data(item.title, artist)
     return None
+
+
+def search_ebay_listings(item: MediaItem) -> Tuple[list, list]:
+    """Active and sold listings: by barcode when one is saved, otherwise by keywords."""
+    owner = (item.artist if item.category == "Music" else item.platform) or ""
+    params = {"category_ids": ebay_market.CATEGORY_IDS[item.category], "limit": 100}
+    keywords = {"q": ebay_market.search_query(item.category, item.title, owner)}
+    barcode = item_barcode(parse_price_data(item.price_data_json))
+
+    def request(path: str, scope: str, query: dict, list_key: str, price_key: str) -> list:
+        token = ebay_access_token(scope)
+        try:
+            response = pricing_get(
+                f"https://api.ebay.com{path}", params={**params, **query},
+                headers={"Authorization": f"Bearer {token}", "X-EBAY-C-MARKETPLACE-ID": "EBAY_US"},
+            )
+            payload = response.json() if response.content else {}
+        except (requests.RequestException, ValueError) as exc:
+            raise HTTPException(status_code=502, detail="eBay search failed.") from exc
+        return ebay_market.parse_listings(payload, list_key, price_key)
+
+    def search(path: str, scope: str, extra: dict, list_key: str, price_key: str) -> list:
+        if barcode:
+            try:
+                listings = request(path, scope, {**extra, "gtin": barcode}, list_key, price_key)
+            except PricingProviderUnavailable:
+                raise
+            except HTTPException:
+                listings = []
+            matched = ebay_market.matching_listings(item.category, item.title, owner, listings)
+            if any(row["edition"] for row in matched):
+                return listings
+        return request(path, scope, {**extra, **keywords}, list_key, price_key)
+
+    base_scope = "https://api.ebay.com/oauth/api_scope"
+    active = search(
+        "/buy/browse/v1/item_summary/search", base_scope,
+        {"filter": "buyingOptions:{FIXED_PRICE},priceCurrency:USD"}, "itemSummaries", "price",
+    )
+    sold = []
+    if EBAY_INSIGHTS_ENABLED:
+        try:
+            sold = search(
+                "/buy/marketplace_insights/v1_beta/item_sales/search",
+                f"{base_scope}/buy.marketplace.insights", {}, "itemSales", "lastSoldPrice",
+            )
+        except HTTPException as exc:
+            logger.warning("eBay sold prices unavailable: %s", exc.detail)
+    return active, sold
+
+
+def fetch_ebay_market(item: MediaItem) -> dict:
+    owner = (item.artist if item.category == "Music" else item.platform) or ""
+    excluded = excluded_listings(parse_price_data(item.price_data_json))
+    active, sold = (
+        ebay_market.group_listings(item.category, item.title, owner, listings, excluded)
+        for listings in search_ebay_listings(item)
+    )
+    sold_url = ebay_market.web_search_url(item.category, item.title, owner, sold=True)
+    return {
+        "fetched_at": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "active": active,
+        "sold": {edition: {**entry, "url": sold_url} for edition, entry in sold.items()},
+        "search_url": ebay_market.web_search_url(item.category, item.title, owner),
+        "sold_url": sold_url,
+    }
+
+
+def fetch_discogs_suggestions(catalog: dict) -> dict:
+    """Discogs' sales-based suggestion for a VG+ copy. Needs the account's seller settings."""
+    global _discogs_suggestions_off_until
+    releases = {edition: entry.get("release_id") for edition, entry in (catalog.get("releases") or {}).items()}
+    if not releases and catalog.get("release_id"):
+        releases = {catalog.get("matched_edition") or "standard": catalog["release_id"]}
+    suggested = {}
+    for edition, release_id in releases.items():
+        if time.monotonic() < _discogs_suggestions_off_until:
+            break
+        try:
+            response = pricing_get(f"https://api.discogs.com/marketplace/price_suggestions/{release_id}")
+            entry = (response.json() or {}).get("Very Good Plus (VG+)") or {}
+        except (HTTPException, requests.RequestException, ValueError, AttributeError) as exc:
+            logger.info("Discogs price suggestions unavailable: %s", exc)
+            _discogs_suggestions_off_until = time.monotonic() + 600
+            break
+        value = entry.get("value")
+        if isinstance(value, (int, float)) and value > 0 and entry.get("currency") in {None, "USD"}:
+            suggested[edition] = {"value": round(float(value), 2), "url": f"https://www.discogs.com/release/{release_id}"}
+    return suggested
+
+
+def combine_price_sources(item: MediaItem, fetch_catalog) -> Optional[dict]:
+    """Keep each provider's figures apart under "markets"; one of them supplies the headline price."""
+    catalog = None
+    errors: List[HTTPException] = []
+    if fetch_catalog:
+        try:
+            catalog = fetch_catalog()
+        except HTTPException as exc:
+            if not ebay_configured():
+                raise
+            errors.append(exc)
+
+    markets = {}
+    if ebay_configured():
+        try:
+            markets["ebay"] = fetch_ebay_market(item)
+        except HTTPException as exc:
+            errors.append(exc)
+    if catalog and catalog.get("source") == "discogs":
+        markets["discogs"] = {
+            "fetched_at": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "active": {
+                edition: entry for edition, entry in catalog["average"].items() if entry.get("value") is not None
+            },
+            "suggested": fetch_discogs_suggestions(catalog),
+        }
+    for error in errors:
+        logger.warning("Price source failed for item %s: %s", item.id, error.detail)
+
+    if catalog:
+        return {**catalog, "markets": markets} if markets else catalog
+
+    ebay = markets.get("ebay")
+    values = {**ebay["active"], **ebay["sold"]} if ebay else {}
+    if not values:
+        if errors:
+            raise errors[0]
+        # Excluding every listing for an item must still replace the figure built from them.
+        if not (ebay and excluded_listings(parse_price_data(item.price_data_json))):
+            return None
+    averages = {
+        edition: {
+            "value": values[edition]["value"] if edition in values else None,
+            "url": values[edition]["url"] if edition in values else None,
+        }
+        for edition in EDITIONS[item.category]
+    }
+    return {
+        "kind": "game" if item.category == "Games" else "music",
+        "source": "ebay",
+        "price_basis": "sold" if ebay["sold"] else "asking",
+        "source_url": ebay["sold_url"] if ebay["sold"] else ebay["search_url"],
+        "average": averages,
+        "markets": markets,
+        "average_change_percent": None,
+        "sold_range": None,
+        "sold_range_by_condition": {},
+    }
+
+
+def fetch_price_data_for_item(item: MediaItem) -> Optional[dict]:
+    if item.category == "Games":
+        if not (item.platform or "").strip():
+            return None
+        # With eBay keys, PriceCharting is only asked for a listing the admin chose.
+        use_catalog = not ebay_configured() or isinstance(remembered_price_source(item, "pinned_url"), str)
+    elif item.category == "Music":
+        if not (item.artist or "").strip():
+            return None
+        use_catalog = bool(DISCOGS_USER_TOKEN) or not ebay_configured()
+    else:
+        return None
+    return combine_price_sources(item, (lambda: fetch_catalog_price_data(item)) if use_catalog else None)
 
 
 def apply_price_data_to_item(item: MediaItem, price_data: Optional[dict]) -> None:
     if not price_data:
         return
-    item.price_data_json = json.dumps(price_data, separators=(",", ":"))
+    previous = parse_price_data(item.price_data_json)
+    data = dict(price_data)
+    identity = price_pin_identity(item)
+    markets = dict(data.get("markets") or {})
+    # A provider that failed this time keeps its dated figures.
+    if previous.get("identity") == identity:
+        for source, market in (previous.get("markets") or {}).items():
+            markets.setdefault(source, market)
+    if markets:
+        data["markets"] = markets
+        data["identity"] = identity
+    # The admin's own settings survive every refresh.
+    for key in ("manual", "barcode", "ebay_excluded", "target"):
+        if previous.get(key):
+            data[key] = previous[key]
+    if previous.get("pinned_for") == price_pin_identity(item) and "pinned_for" not in data:
+        for key in ("pinned_for", "pinned_url", "pinned_release_id"):
+            if key in previous:
+                data[key] = previous[key]
+    # A single chosen pressing describes the owned copy, whatever Discogs calls it.
+    matched = data.get("matched_edition")
+    if item.owned_edition in EDITIONS["Music"] and matched and item.owned_edition != matched:
+        averages = {name: {"value": None, "url": None} for name in EDITIONS["Music"]}
+        averages[item.owned_edition] = data["average"][matched]
+        data["average"] = averages
+        data["matched_edition"] = item.owned_edition
+    item.price_data_json = json.dumps(data, separators=(",", ":"))
     item.price_last_fetched_at = utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fetch_selected_price_data(item: MediaItem, product_url: Optional[str], release_id: Optional[int]) -> Optional[dict]:
+    """Fetch the source named in the request and remember it for later refreshes."""
+    if product_url and item.category == "Games" and item.platform:
+        match = fetch_pricecharting_public_product(product_url, item.title, item.platform, trusted=True)
+        if not match:
+            return None
+        chosen = {**format_pricecharting_match(match), "pinned_url": match["url"], "pinned_for": price_pin_identity(item)}
+        return combine_price_sources(item, lambda: chosen)
+    if release_id is not None and item.category == "Music":
+        fetched = fetch_discogs_release_price_data(release_id)
+        if not fetched:
+            return None
+        chosen = {**fetched, "pinned_release_id": release_id, "pinned_for": price_pin_identity(item)}
+        return combine_price_sources(item, lambda: chosen)
+    return fetch_price_data_for_item(item)
+
+
+def record_item_price_history(session: Session, subject: str, item: MediaItem) -> None:
+    if not PRICE_HISTORY_RECORD_API:
+        return
+    record_fetched_prices(session, subject, parse_price_data(item.price_data_json), utc_now().strftime("%Y-%m-%d"))
+
+
+def no_price_match_message(category: str) -> str:
+    if category == "Games" and ebay_configured():
+        return "No eBay listing clearly stated its edition. Log a price on the chart, or enter one under Edit > Price & edition."
+    if category == "Games":
+        return (
+            "No automatic match. Paste the product URL under Show Alternatives, "
+            "or enter prices under Edit > Price & edition."
+        )
+    return (
+        "No priced vinyl listing matched. Choose a release under Show Alternatives, "
+        "or enter prices under Edit > Price & edition."
+    )
 
 
 def fetch_and_store_price_data_for_item(item: MediaItem, force: bool = False) -> bool:
@@ -3938,7 +4421,9 @@ def refresh_due_price_data(limit: int = PRICE_REFRESH_BATCH_SIZE, force: bool = 
         for item in items:
             if attempted_count >= limit:
                 break
-            if item.category == "Games" and not (item.platform or "").strip():
+            if item.category == "Games" and not (
+                (ebay_configured() or PRICE_AUTO_REFRESH_GAMES) and (item.platform or "").strip()
+            ):
                 continue
             if item.category == "Music" and not (item.artist or "").strip():
                 continue
@@ -3953,6 +4438,7 @@ def refresh_due_price_data(limit: int = PRICE_REFRESH_BATCH_SIZE, force: bool = 
             try:
                 if fetch_and_store_price_data_for_item(item, force=True):
                     session.add(item)
+                    record_item_price_history(session, f"media:{item.id}", item)
                     session.commit()
                     updated_count += 1
             except Exception as exc:
@@ -4019,8 +4505,12 @@ def process_next_price_job() -> bool:
             failure_reason = "no_price"
     except PricingProviderUnavailable as exc:
         logger.warning("Price enrichment deferred for item %s: %s", snapshot["id"], exc.detail)
-        message = "The price provider is temporarily unavailable; the job will retry after its cooldown."
-        deferred = True
+        if exc.challenged:
+            message = exc.detail
+            failure_reason = "provider_challenge"
+        else:
+            message = "The price provider is temporarily unavailable; the job will retry after its cooldown."
+            deferred = True
     except Exception:
         logger.exception("Price enrichment failed for item %s", snapshot["id"])
         message = "The price provider failed. Retry when it is available."
@@ -4060,6 +4550,7 @@ def process_next_price_job() -> bool:
             job.message = None
             session.add(item)
             session.add(job)
+            record_item_price_history(session, f"media:{item.id}", item)
         session.commit()
     if event:
         logger.warning("%s", json.dumps(event))
@@ -4105,6 +4596,38 @@ def start_price_job_worker() -> None:
     _price_job_worker = worker
 
 
+def run_price_maintenance() -> None:
+    """Drop price records past the retention period and note today's collection value."""
+    now = utc_now()
+    with Session(engine) as session:
+        session.exec(text("BEGIN IMMEDIATE"))
+        removed = purge_old_price_data(session, now.date())
+        snapshot_collection_value(session, now.strftime("%Y-%m-%d"))
+        session.commit()
+    if removed:
+        logger.info("Removed %s price record(s) older than one year.", removed)
+
+
+def price_maintenance_loop() -> None:
+    while True:
+        try:
+            run_price_maintenance()
+        except Exception:
+            logger.exception("Price maintenance failed")
+        time.sleep(24 * 60 * 60)
+
+
+_price_maintenance_started = False
+
+
+def start_price_maintenance() -> None:
+    global _price_maintenance_started
+    if _price_maintenance_started:
+        return
+    _price_maintenance_started = True
+    threading.Thread(target=price_maintenance_loop, daemon=True, name="price-maintenance").start()
+
+
 @app.on_event("startup")
 def on_startup() -> None:
     if not ADMIN_PASSWORD.strip():
@@ -4117,6 +4640,7 @@ def on_startup() -> None:
     ensure_systems()
     start_price_job_worker()
     start_pricing_refresh_scheduler()
+    start_price_maintenance()
 
 
 @app.get("/api/health")
@@ -4296,6 +4820,7 @@ def transfer_wishlist_media(
         if not item.price_data_json:
             session.add(PriceJob(item_id=item.id))
         session.add(WishlistTransferRecord(wishlist_kind=transfer.wishlistKind, wishlist_id=transfer.wishlistId))
+        move_price_history(session, f"wishlist:{transfer.wishlistId}", f"media:{item.id}")
         session.commit()
         session.refresh(item)
         return item
@@ -4332,6 +4857,7 @@ def delete_media_item(item_id: int, authorization: Optional[str] = Header(defaul
         link = session.exec(select(MediaShareLink).where(MediaShareLink.item_id == item_id)).first()
         if link:
             session.delete(link)
+        delete_price_history(session, f"media:{item_id}")
         session.delete(item)
         session.commit()
         return {"success": True}
@@ -4511,26 +5037,19 @@ def fetch_item_price_data(
             raise HTTPException(status_code=400, detail="Price data is only available for game and music items")
 
         try:
-            if product_url and item.category == "Games" and item.platform:
-                match = fetch_pricecharting_public_product(product_url, item.title, item.platform)
-                fetched = format_pricecharting_match(match) if match else None
-                if fetched:
-                    apply_price_data_to_item(item, fetched)
-            elif release_id and item.category == "Music":
-                fetched = fetch_discogs_release_price_data(release_id)
-                if fetched:
-                    apply_price_data_to_item(item, fetched)
-            else:
-                fetched = fetch_and_store_price_data_for_item(item, force=True)
+            fetched = fetch_selected_price_data(item, product_url, release_id)
+            if fetched:
+                apply_price_data_to_item(item, fetched)
         except HTTPException:
             raise
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Could not fetch price data: {exc}") from exc
 
         if not fetched:
-            raise HTTPException(status_code=404, detail="No pricing data match was found for this item")
+            raise HTTPException(status_code=404, detail=no_price_match_message(item.category))
 
         session.add(item)
+        record_item_price_history(session, f"media:{item.id}", item)
         session.commit()
         session.refresh(item)
         return item
@@ -4557,25 +5076,211 @@ def fetch_wishlist_item_price_data(
     if category == "Music" and not artist:
         raise HTTPException(status_code=400, detail="Artist is required to fetch music price data")
 
-    item = MediaItem(title=title, category=category, platform=platform, artist=artist, genre="", notes=request.notes)
+    item = MediaItem(
+        title=title, category=category, platform=platform, artist=artist, genre="", notes=request.notes,
+        owned_edition=request.owned_edition, price_data_json=request.price_data_json,
+    )
     try:
-        if request.product_url and category == "Games":
-            match = fetch_pricecharting_public_product(request.product_url, title, platform or "")
-            fetched = format_pricecharting_match(match) if match else None
-        elif request.release_id is not None and category == "Music":
-            fetched = fetch_discogs_release_price_data(request.release_id)
-        else:
-            fetched = fetch_price_data_for_item(item)
+        fetched = fetch_selected_price_data(item, request.product_url, request.release_id)
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Could not fetch price data: {exc}") from exc
 
     if not fetched:
-        raise HTTPException(status_code=404, detail="No pricing data match was found for this item")
+        raise HTTPException(status_code=404, detail=no_price_match_message(category))
 
     apply_price_data_to_item(item, fetched)
+    wishlist_id = (request.wishlist_id or "").strip()
+    if wishlist_id:
+        with Session(engine) as session:
+            record_item_price_history(session, f"wishlist:{wishlist_id}", item)
+            session.commit()
     return item
+
+
+def validated_history_subject(session: Session, subject: str) -> str:
+    kind, _, key = subject.partition(":")
+    if kind == "media" and re.fullmatch(r"\d{1,12}", key):
+        if not session.get(MediaItem, int(key)):
+            raise HTTPException(status_code=404, detail="Media item not found")
+    elif kind != "wishlist" or not key.strip() or len(key) > 100:
+        raise HTTPException(status_code=422, detail="Unknown price history subject.")
+    return subject
+
+
+@app.get("/api/price-history")
+def read_price_history(subject: str, response: Response, authorization: Optional[str] = Header(default=None)) -> List[PriceHistory]:
+    if not PRICE_HISTORY_PUBLIC:
+        require_admin(authorization)
+    response.headers["Cache-Control"] = "no-store"
+    with Session(engine) as session:
+        validated_history_subject(session, subject)
+        return session.exec(
+            select(PriceHistory).where(PriceHistory.subject == subject)
+            .order_by(PriceHistory.recorded_on, PriceHistory.id)
+        ).all()
+
+
+def logged_point(entry: Union[PriceHistoryEntry, PriceHistoryBatch], value: float, recorded_on: str) -> PriceHistory:
+    if entry.edition not in {edition for editions in EDITIONS.values() for edition in editions}:
+        raise HTTPException(status_code=422, detail="Unknown edition.")
+    if not 0 < value <= 1_000_000:
+        raise HTTPException(status_code=422, detail="Enter a price above zero.")
+    try:
+        recorded = datetime.strptime(recorded_on, "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Enter the date as YYYY-MM-DD.") from exc
+    # A day's grace covers browsers ahead of UTC.
+    if recorded > (utc_now() + timedelta(days=1)).date():
+        raise HTTPException(status_code=422, detail="The date cannot be in the future.")
+    if recorded.isoformat() < retention_cutoff(utc_now().date()):
+        raise HTTPException(status_code=422, detail="Prices older than a year are not kept.")
+    return PriceHistory(
+        subject=entry.subject, source=entry.source, kind=entry.kind, edition=entry.edition,
+        value=round(value, 2), recorded_on=recorded.isoformat(), origin="logged",
+        note=(entry.note or "").strip()[:200] or None,
+    )
+
+
+@app.post("/api/price-history")
+def log_price(entry: PriceHistoryEntry, authorization: Optional[str] = Header(default=None)) -> PriceHistory:
+    require_admin(authorization)
+    point = logged_point(entry, entry.value, entry.recorded_on)
+    with Session(engine) as session:
+        validated_history_subject(session, entry.subject)
+        session.add(point)
+        session.commit()
+        session.refresh(point)
+        return point
+
+
+@app.post("/api/price-history/batch")
+def log_prices(batch: PriceHistoryBatch, authorization: Optional[str] = Header(default=None)) -> dict:
+    require_admin(authorization)
+    if not 0 < len(batch.points) <= 100:
+        raise HTTPException(status_code=422, detail="Save between 1 and 100 prices at a time.")
+    points = [logged_point(batch, row.value, row.recorded_on) for row in batch.points]
+    with Session(engine) as session:
+        validated_history_subject(session, batch.subject)
+        added = log_price_points(session, points)
+        session.commit()
+        return {"added": len(added), "skipped": len(points) - len(added)}
+
+
+def price_history_names(session: Session, subjects: set) -> Dict[str, Tuple[str, str, str]]:
+    names: Dict[str, Tuple[str, str, str]] = {}
+    for item in session.exec(select(MediaItem)).all():
+        owner = item.artist if item.category == "Music" else item.platform
+        names[f"media:{item.id}"] = (item.title, item.category, owner or "")
+    for entry in session.exec(select(SyncedWishlistEntry)).all():
+        subject = f"wishlist:{entry.wishlist_id}"
+        if subject in subjects and entry.item_json:
+            item = parse_price_data(entry.item_json)
+            names[subject] = (
+                str(item.get("title") or ""), str(item.get("category") or "Games"),
+                str(item.get("artist") or item.get("platform") or ""),
+            )
+    return names
+
+
+def spreadsheet_text(value: str) -> str:
+    """Stop spreadsheet apps from running a title as a formula."""
+    return f"'{value}" if value.startswith(("=", "+", "-", "@", "\t", "\r")) else value
+
+
+@app.get("/api/price-history/export.csv")
+def export_price_history(authorization: Optional[str] = Header(default=None)) -> Response:
+    require_admin(authorization)
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Title", "Category", "Platform or artist", "List", "Source", "Type", "Edition", "Price USD", "Date", "Recorded by", "Note"])
+    with Session(engine) as session:
+        points = session.exec(
+            select(PriceHistory).order_by(PriceHistory.subject, PriceHistory.recorded_on, PriceHistory.id)
+        ).all()
+        names = price_history_names(session, {point.subject for point in points})
+    for point in points:
+        title, category, owner = names.get(point.subject, (point.subject, "", ""))
+        writer.writerow([
+            spreadsheet_text(title), category, spreadsheet_text(owner),
+            "wishlist" if point.subject.startswith("wishlist:") else "collection",
+            point.source, point.kind, point.edition, f"{point.value:.2f}", point.recorded_on,
+            "you" if point.origin == "logged" else "fetch", spreadsheet_text(point.note or ""),
+        ])
+    return Response(
+        content="\ufeff" + output.getvalue(), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="price-history.csv"', "Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/collection/value-history")
+def collection_value_history(response: Response, authorization: Optional[str] = Header(default=None)) -> List[CollectionValueSnapshot]:
+    require_admin(authorization)
+    response.headers["Cache-Control"] = "no-store"
+    with Session(engine) as session:
+        session.exec(text("BEGIN IMMEDIATE"))
+        snapshot_collection_value(session, utc_now().strftime("%Y-%m-%d"))
+        session.commit()
+        return session.exec(select(CollectionValueSnapshot).order_by(CollectionValueSnapshot.recorded_on)).all()
+
+
+@app.get("/api/pricing/status")
+def pricing_status(response: Response, authorization: Optional[str] = Header(default=None)) -> dict:
+    require_admin(authorization)
+    response.headers["Cache-Control"] = "no-store"
+    now = time.monotonic()
+
+    def blocked(host: str) -> int:
+        with _pricing_blocked_lock:
+            return max(0, int(_pricing_blocked_until.get(host, 0) - now))
+
+    return {
+        "ebay": {
+            "configured": ebay_configured(), "sold_enabled": EBAY_INSIGHTS_ENABLED,
+            "calls_today": _ebay_calls.get(utc_now().strftime("%Y-%m-%d"), 0),
+            "daily_limit": EBAY_DAILY_CALL_LIMIT, "blocked_seconds": blocked("api.ebay.com"),
+        },
+        "discogs": {"configured": bool(DISCOGS_USER_TOKEN), "blocked_seconds": blocked("api.discogs.com")},
+        "pricecharting": {"blocked_seconds": blocked("www.pricecharting.com")},
+    }
+
+
+@app.post("/api/pricing/ebay-listings")
+def ebay_listings(payload: EbayListingsRequest, response: Response, authorization: Optional[str] = Header(default=None)) -> dict:
+    """The listings behind an item's eBay figures, so wrong ones can be excluded."""
+    require_admin(authorization)
+    response.headers["Cache-Control"] = "no-store"
+    if not ebay_configured():
+        raise HTTPException(status_code=503, detail="eBay API keys are not configured yet.")
+    owner = ((payload.artist if payload.category == "Music" else payload.platform) or "").strip()
+    if payload.category not in EDITIONS or not payload.title.strip() or not owner:
+        raise HTTPException(status_code=422, detail="A title and a platform or artist are required.")
+    item = MediaItem(
+        title=payload.title.strip(), category=payload.category, genre="", platform=payload.platform,
+        artist=payload.artist, price_data_json=payload.price_data_json,
+    )
+    excluded = set(excluded_listings(parse_price_data(payload.price_data_json)))
+    active, sold = (
+        [
+            {**row, "excluded": row["item_id"] in excluded}
+            for row in ebay_market.matching_listings(payload.category, item.title, owner, listings)
+        ]
+        for listings in search_ebay_listings(item)
+    )
+    return {"active": active, "sold": sold}
+
+
+@app.delete("/api/price-history/{point_id}")
+def remove_price_point(point_id: int, authorization: Optional[str] = Header(default=None)) -> dict:
+    require_admin(authorization)
+    with Session(engine) as session:
+        point = session.get(PriceHistory, point_id)
+        if not point:
+            raise HTTPException(status_code=404, detail="Price point not found")
+        session.delete(point)
+        session.commit()
+        return {"success": True}
 
 
 @app.post("/api/pricing/game-candidates")
@@ -5158,6 +5863,8 @@ def change_synced_wishlist(
             entry.revision += 1
         entry.item_json = json.dumps(change.item, separators=(",", ":"), ensure_ascii=False) if change.item is not None else None
         session.add(entry)
+        if change.item is None:
+            delete_price_history(session, f"wishlist:{wishlist_id}")
         session.commit()
         session.refresh(entry)
         return {"status": "applied", **synced_wishlist_entry(entry)}
@@ -5190,6 +5897,7 @@ def _wishlist_game_to_dict(wg: WishlistGame) -> dict:
         "star_rating": wg.star_rating,
         "price_data_json": wg.price_data_json,
         "price_last_fetched_at": wg.price_last_fetched_at,
+        "owned_edition": wg.owned_edition,
         "sortOrder": wg.sort_order,
     }
 
@@ -5222,6 +5930,9 @@ def _dict_to_wishlist_game(data: dict, existing: Optional[WishlistGame] = None) 
     wg.star_rating = int(sr) if sr is not None else None
     wg.price_data_json = data.get("price_data_json")
     wg.price_last_fetched_at = data.get("price_last_fetched_at")
+    # Browsers still running the previous release omit the field.
+    if "owned_edition" in data:
+        wg.owned_edition = data.get("owned_edition")
     so = data.get("sortOrder") or data.get("sort_order") or 0
     wg.sort_order = int(so) if so is not None else 0
     return wg
@@ -5245,7 +5956,7 @@ def _wishlist_game_comparable(item: Optional[dict]) -> Optional[tuple]:
         "title", "category", "platform", "genre", "genres", "year_released",
         "release_date", "rating", "players", "cooperative", "artist", "publisher", "format", "region",
         "cover_image", "spine_image", "disc_image", "tags", "notes", "star_rating",
-        "price_data_json", "price_last_fetched_at",
+        "price_data_json", "price_last_fetched_at", "owned_edition",
     )
     values = {**item, "category": item.get("category") or "Games", "genre": item.get("genre") or ""}
     return tuple(values.get(field) for field in fields)
@@ -5280,6 +5991,7 @@ def change_wishlist_game(
         if change.item is None:
             if existing:
                 session.delete(existing)
+            delete_price_history(session, f"wishlist:{wishlist_id}")
             session.commit()
             return {"status": "applied", "item": None}
 
@@ -5329,6 +6041,7 @@ def sync_wishlist_games(
         all_server = session.exec(select(WishlistGame)).all()
         for row in all_server:
             if row.wishlist_id not in incoming_ids:
+                delete_price_history(session, f"wishlist:{row.wishlist_id}")
                 session.delete(row)
 
         session.commit()
@@ -5370,6 +6083,7 @@ def delete_wishlist_game(
         if not wg:
             raise HTTPException(status_code=404, detail="Wish list item not found")
         session.delete(wg)
+        delete_price_history(session, f"wishlist:{wishlist_id}")
         session.commit()
     return {"success": True}
 

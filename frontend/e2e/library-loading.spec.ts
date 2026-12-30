@@ -325,7 +325,7 @@ for (const { category, failure, width } of [
 
     await expect(page.getByRole('alert')).toHaveText('Could not load your library. Check your connection and try again.');
     await expect(page.locator('.library-screen .library-header-subcopy')).toHaveText('LIBRARY UNAVAILABLE');
-    await expect(page.getByRole('button', { name: `${category === 'Games' ? 'CIB' : 'STANDARD'} TOTAL UNAVAILABLE` })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'EST. VALUE UNAVAILABLE' })).toBeVisible();
     await expect(page.getByText('No games found on memory card...')).toHaveCount(0);
 
     const retry = page.getByRole('button', { name: 'Retry', exact: true });

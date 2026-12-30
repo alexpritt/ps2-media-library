@@ -8,6 +8,14 @@
   import { matchesLibrarySearch } from './librarySearch';
   import { createLocalWishlistStore, sameWishlistValue } from './localWishlist';
   import MusicReleasePicker, { type MusicReleaseData } from './MusicReleasePicker.svelte';
+  import CollectionValuePanel from './CollectionValuePanel.svelte';
+  import PriceEditionFields from './PriceEditionFields.svelte';
+  import PriceHistoryPanel from './PriceHistoryPanel.svelte';
+  import {
+    barcodeDigits, discogsPageUrl, editionLabel, editionsFor, editionValue, effectiveEdition, hasNoPrices, isStalePrice,
+    manualValue, parsePriceData, priceFetches, priceSearchUrl, targetPrice, targetReached, withManualPrices,
+    type Edition, type PriceSettings,
+  } from './priceEditions';
   import type { LocalWishlistConflict, LocalWishlistDocument, LocalWishlistEntry, SyncedWishlistConflict } from './localWishlist';
 
   type Stage = 'boot' | 'console' | 'library' | 'details';
@@ -67,6 +75,10 @@
     disc_image: string | null;
     notes: string;
     starRating: number | null;
+    ownedEdition: string;
+    manualPrices: Partial<Record<Edition, string>>;
+    forgetListing: boolean;
+    priceSettings?: { barcode?: string; target?: string };
   };
 
   type WishlistSystemForm = {
@@ -90,11 +102,6 @@
     tone: DetailTagTone;
   };
 
-  type PriceValue = {
-    value: number | null;
-    url: string | null;
-  };
-
   type BulkResultEntry = {
     line: string;
     status: 'success' | 'error' | 'needs_review';
@@ -108,24 +115,22 @@
     uploadKind?: 'games' | 'music';
   };
 
-  type DetailPriceData = {
-    kind: 'game' | 'music' | 'unknown';
-    averageLoose: PriceValue;
-    averageCib: PriceValue;
-    averageNew: PriceValue;
-    averageStandard: PriceValue;
-    averageLimited: PriceValue;
-    averageChangePercent: number | null;
-    soldRangeMin: number | null;
-    soldRangeMax: number | null;
-    soldRangeByCondition: Record<string, { min: number; max: number }>;
-  };
-
-  type DetailPriceSummaryEntry = {
+  type DetailPriceEntry = {
+    edition: Edition;
     label: string;
     value: number | null;
     url: string | null;
-    colorClass: string;
+    manual: boolean;
+    owned: boolean;
+    premium: number | null;
+  };
+
+  type DetailPriceData = {
+    entries: DetailPriceEntry[];
+    owned: DetailPriceEntry | null;
+    source: 'pricecharting' | 'discogs' | 'ebay' | 'manual' | '';
+    estimate: boolean;
+    basis: 'asking' | 'sold';
   };
 
   type ConsoleOption = {
@@ -135,6 +140,12 @@
     logoImage?: string;
     caseType?: 'disc' | 'cartridge' | 'hybrid';
     appearancePreset?: string | null;
+  };
+
+  type PricingStatus = {
+    ebay: { configured: boolean; calls_today: number; daily_limit: number; blocked_seconds: number };
+    discogs: { configured: boolean; blocked_seconds: number };
+    pricecharting: { blocked_seconds: number };
   };
 
   type FetchToolKey = 'gameArt' | 'gameDetails' | 'gamePrice' | 'musicArt' | 'musicDetails' | 'musicPrice';
@@ -164,7 +175,7 @@
 
   type FetchToolState = {
     running: boolean;
-    runningAction: 'empty' | 'all' | null;
+    runningAction: 'empty' | 'all' | 'stale' | null;
     processed: number;
     total: number;
     progress: number;
@@ -297,10 +308,10 @@
   const fetchToolEntries: Array<{ key: FetchToolKey; title: string; description: string }> = [
     { key: 'gameArt', title: 'Game Art', description: 'Fetch cover, spine, and disc art for games in libraries and wish lists.' },
     { key: 'gameDetails', title: 'Game Details', description: 'Fetch notes, genre, publisher, release, ESRB, players, and co-op data.' },
-    { key: 'gamePrice', title: 'Game Price', description: 'Fetch PriceCharting price data for games in libraries and wish lists.' },
+    { key: 'gamePrice', title: 'Game Price', description: 'Fetch eBay prices (PriceCharting without eBay keys) for up to 15 games per run, stopping if the provider refuses.' },
     { key: 'musicArt', title: 'Album Art', description: 'Fetch album covers for music entries in libraries and wish lists.' },
     { key: 'musicDetails', title: 'Album Details', description: 'Fetch music genre and release details for libraries and wish lists.' },
-    { key: 'musicPrice', title: 'Album Price', description: 'Fetch Discogs price data for music entries in libraries and wish lists.' },
+    { key: 'musicPrice', title: 'Album Price', description: 'Fetch Discogs and eBay price data for music entries in libraries and wish lists.' },
   ];
 
   function apiPath(path: string) {
@@ -524,6 +535,8 @@
   let bulkAddWishlistResults: { title: string; status: 'success' | 'error'; message: string }[] = [];
   let bulkAddWishlistStatusText = '';
   let adminForm: AdminForm = emptyAdminForm();
+  const GAME_PRICE_RUN_LIMIT = 15;
+  const gamePriceAttempts = new Set<string>();
   let editableSystems: EditableSystem[] = [];
   let systemLoadState: 'loading' | 'ready' | 'error' = 'loading';
   let systemLoadGeneration = 0;
@@ -583,6 +596,8 @@
   let detailRatingKey = '';
   let detailRatingDirty = false;
   let fetchToolsOpen = false;
+  let pricingStatus: PricingStatus | null = null;
+  let priceStaleDays = 30;
   let fetchToolsRunId = 0;
   let fetchToolsBusy = false;
   let fetchToolsCancelRequested = false;
@@ -614,19 +629,7 @@
     musicDetails: 'all',
     musicPrice: 'all',
   };
-  let detailPriceSummary: DetailPriceSummaryEntry[] = [];
-  let detailPriceData: DetailPriceData = {
-    kind: 'unknown',
-    averageLoose: { value: null, url: null },
-    averageCib: { value: null, url: null },
-    averageNew: { value: null, url: null },
-    averageStandard: { value: null, url: null },
-    averageLimited: { value: null, url: null },
-    averageChangePercent: null,
-    soldRangeMin: null,
-    soldRangeMax: null,
-    soldRangeByCondition: {},
-  };
+  let detailPriceData: DetailPriceData = { entries: [], owned: null, source: '', estimate: false, basis: 'asking' };
 
   function combinedStarRating(item: MediaItem): number | null {
     return item.star_rating ?? null;
@@ -664,7 +667,6 @@
   }
   $: detailRatingDirty = detailEditedStarRating !== detailInitialStarRating;
   $: detailPriceData = parseDetailPriceData(detailItem);
-  $: detailPriceSummary = detailPriceSummaryEntries(detailItem, detailPriceData);
   $: consoleHeaderSelection = hoveredConsole ?? (stage === 'console' ? selectedConsole : null);
   $: consoleHeaderOption = availableConsoles.find((item) => item.name === consoleHeaderSelection) ?? null;
   $: if (stage !== 'console') {
@@ -779,20 +781,20 @@
     : selectedConsole ?? activeConsole.name;
   $: libraryHeaderRight = libraryCountLabel;
   $: selectedWishlistGameItems = gameWishlist.filter((item) => item.platform === (selectedConsole ?? activeConsole.name));
-  $: wishlistConsoleGamesCostTotal = sumCollectionCibOrStandard(gameWishlist, false);
-  $: wishlistLibraryGamesCostTotal = sumCollectionCibOrStandard(selectedWishlistGameItems, false);
+  $: wishlistConsoleGamesCostTotal = sumCollectionValue(gameWishlist);
+  $: wishlistLibraryGamesCostTotal = sumCollectionValue(selectedWishlistGameItems);
   $: libraryCostTotal = libraryView === 'wishlist'
     ? category === 'Music'
-      ? sumCollectionCibOrStandard(musicWishlist, true)
+      ? sumCollectionValue(musicWishlist)
       : wishlistLibraryGamesCostTotal
     : collectionIndex.reduce((total, item) => total + item.priceValue, 0);
-  $: libraryCostLabel = `${category === 'Music' ? 'STANDARD' : 'CIB'} TOTAL ${
+  $: libraryCostLabel = `EST. VALUE ${
     libraryLoading ? 'LOADING' : libraryLoadError ? 'UNAVAILABLE' : formatCurrencyCompact(libraryCostTotal)
   }`;
   $: consoleOwnedGamesCostTotal = libraryView === 'wishlist'
     ? wishlistConsoleGamesCostTotal
     : collectionOverview?.cibTotal ?? 0;
-  $: consoleOwnedGamesCostLabel = `CIB TOTAL ${overviewLoadState !== 'ready'
+  $: consoleOwnedGamesCostLabel = `EST. VALUE ${overviewLoadState !== 'ready'
     ? overviewLoadState === 'loading' ? 'LOADING' : 'UNAVAILABLE'
     : formatCurrencyCompact(consoleOwnedGamesCostTotal)}`;
   $: libraryGridKey = `${libraryView}-${category ?? ''}-${selectedConsole ?? ''}-${librarySearch.trim().toLowerCase()}-${libraryPlayersFilter ?? 'all'}-${libraryStarFilter ?? 'all'}-${page}`;
@@ -1758,6 +1760,10 @@
       disc_image: item.disc_image ?? null,
       notes: item.notes ?? '',
       starRating: item.star_rating ?? null,
+      ownedEdition: item.owned_edition ?? '',
+      manualPrices: {},
+      forgetListing: false,
+      priceSettings: {},
     };
     adminPublisherChoice = '';
     adminGameGenreChoice = '';
@@ -1855,7 +1861,7 @@
     };
   }
 
-  function createWishlistMediaPayload(kind: 'games' | 'music'): WishlistMediaItem {
+  function createWishlistMediaPayload(kind: 'games' | 'music', priceData: { price_data_json?: string }): WishlistMediaItem {
     const existing = !wishlistCreating && isWishlistMediaItem(adminContextItem)
       && adminContextItem.wishlistId === wishlistEditingId && adminContextItem.wishlistKind === kind
       ? adminContextItem : null;
@@ -1864,15 +1870,23 @@
       id: adminForm.id ?? createWishlistMediaId(),
       wishlistId: wishlistCreating ? createWishlistId(kind) : wishlistEditingId ?? createWishlistId(kind),
       wishlistKind: kind,
-      price_data_json: existing?.price_data_json ?? null,
+      price_data_json: priceData.price_data_json ?? existing?.price_data_json ?? null,
       price_last_fetched_at: existing?.price_last_fetched_at ?? null,
+      owned_edition: editionsFor(adminForm.category).some(({ id }) => id === adminForm.ownedEdition)
+        ? adminForm.ownedEdition : null,
     };
   }
 
   async function saveWishlistMediaItem(kind: 'games' | 'music', continueAdding = false) {
     const wasCreating = wishlistCreating;
     const isEditingExisting = Boolean(wishlistEditingId) && !wishlistCreating;
-    const nextItem = createWishlistMediaPayload(kind);
+    const priceData = editedPriceData(wishlistCreating || !isWishlistMediaItem(adminContextItem)
+      ? null : adminContextItem.price_data_json);
+    if (!priceData || barcodeProblem()) {
+      adminError = barcodeProblem() || 'Enter prices as numbers, for example 24.99.';
+      return;
+    }
+    const nextItem = createWishlistMediaPayload(kind, priceData);
     let conflict = false;
     if (kind === 'games') {
       gameWishlist = [nextItem, ...gameWishlist.filter((item) => item.wishlistId !== nextItem.wishlistId)];
@@ -2014,6 +2028,7 @@
       star_rating: item.star_rating,
       price_data_json: item.price_data_json,
       price_last_fetched_at: item.price_last_fetched_at,
+      owned_edition: item.owned_edition ?? null,
     };
   }
 
@@ -2507,6 +2522,10 @@
       disc_image: null,
       notes: '',
       starRating: null,
+      ownedEdition: '',
+      manualPrices: {},
+      forgetListing: false,
+      priceSettings: {},
     };
   }
 
@@ -3081,93 +3100,41 @@
     return `${genres} | ${publisher} | ${players} | ${cooperative} | ${rating}`;
   }
 
-  function readPriceValue(rawValue: unknown, rawUrl: unknown): PriceValue {
-    const value = typeof rawValue === 'number' && Number.isFinite(rawValue) ? rawValue : null;
-    const url = typeof rawUrl === 'string' && rawUrl.trim() ? rawUrl.trim() : null;
-    return { value, url };
+  function parseDetailPriceData(item: MediaItem | null): DetailPriceData {
+    if (!item) return { entries: [], owned: null, source: '', estimate: false, basis: 'asking' };
+    const data = parsePriceData(item.price_data_json);
+    const average = (data.average ?? {}) as Record<string, { url?: unknown } | undefined>;
+    const ownedEdition = effectiveEdition(item, data);
+    const editions = editionsFor(item.category);
+    const base = editions.length ? editionValue(data, editions[0].id) : null;
+    const entries = editions.map(({ id, label }, index): DetailPriceEntry => {
+      const value = editionValue(data, id);
+      const url = average[id]?.url;
+      return {
+        edition: id,
+        label: label.toUpperCase(),
+        value,
+        url: typeof url === 'string' && url.startsWith('https://') ? url : null,
+        manual: manualValue(data, id) !== null,
+        owned: id === ownedEdition,
+        premium: index > 0 && base !== null && base > 0 && value !== null ? ((value - base) / base) * 100 : null,
+      };
+    });
+    const source = data.source === 'pricecharting' || data.source === 'discogs' || data.source === 'ebay'
+      || data.source === 'manual' ? data.source : '';
+    return {
+      entries, owned: entries.find((entry) => entry.owned) ?? null, source, estimate: data.estimate === true,
+      basis: data.price_basis === 'sold' ? 'sold' : 'asking',
+    };
   }
 
-  function parseDetailPriceData(item: MediaItem | null): DetailPriceData {
-    const empty: DetailPriceData = {
-      kind: 'unknown',
-      averageLoose: { value: null, url: null },
-      averageCib: { value: null, url: null },
-      averageNew: { value: null, url: null },
-      averageStandard: { value: null, url: null },
-      averageLimited: { value: null, url: null },
-      averageChangePercent: null,
-      soldRangeMin: null,
-      soldRangeMax: null,
-      soldRangeByCondition: {},
-    };
-
-    if (!item?.price_data_json) {
-      return {
-        ...empty,
-        kind: item?.category === 'Games' ? 'game' : item?.category === 'Music' ? 'music' : 'unknown',
-      };
-    }
-
-    try {
-      const parsed = JSON.parse(item.price_data_json) as Record<string, unknown>;
-      const average = (parsed?.average ?? {}) as Record<string, unknown>;
-      const hasVerifiedSales = parsed.source !== 'pricecharting' && parsed.source !== 'discogs';
-      const soldRange = (hasVerifiedSales ? parsed?.sold_range ?? {} : {}) as Record<string, unknown>;
-      const soldRangeByCondition = (hasVerifiedSales ? parsed?.sold_range_by_condition ?? {} : {}) as Record<string, Record<string, number>>;
-
-      const loose = (average.loose ?? {}) as Record<string, unknown>;
-      const cib = (average.cib ?? {}) as Record<string, unknown>;
-      const newValue = (average.new ?? {}) as Record<string, unknown>;
-      const standard = (average.standard ?? {}) as Record<string, unknown>;
-      const limited = (average.limited ?? {}) as Record<string, unknown>;
-
-      const kindRaw = typeof parsed?.kind === 'string' ? parsed.kind.toLowerCase() : '';
-      const kind: DetailPriceData['kind'] = kindRaw === 'game' || kindRaw === 'music'
-        ? kindRaw
-        : item.category === 'Games'
-          ? 'game'
-          : item.category === 'Music'
-            ? 'music'
-            : 'unknown';
-
-      const averageChangePercent = typeof parsed?.average_change_percent === 'number' && Number.isFinite(parsed.average_change_percent)
-        ? parsed.average_change_percent
-        : null;
-      const soldRangeMin = typeof soldRange?.min === 'number' && Number.isFinite(soldRange.min) ? soldRange.min : null;
-      const soldRangeMax = typeof soldRange?.max === 'number' && Number.isFinite(soldRange.max) ? soldRange.max : null;
-
-      // Parse per-condition sold ranges, validating the structure
-      const parsedSoldRangeByCondition: Record<string, { min: number; max: number }> = {};
-      if (typeof soldRangeByCondition === 'object' && soldRangeByCondition !== null) {
-        for (const [condition, range] of Object.entries(soldRangeByCondition)) {
-          if (typeof range === 'object' && range !== null && 'min' in range && 'max' in range) {
-            const min = (range as Record<string, unknown>).min;
-            const max = (range as Record<string, unknown>).max;
-            if (typeof min === 'number' && typeof max === 'number' && Number.isFinite(min) && Number.isFinite(max)) {
-              parsedSoldRangeByCondition[condition] = { min, max };
-            }
-          }
-        }
-      }
-
-      return {
-        kind,
-        averageLoose: readPriceValue(loose.value, loose.url),
-        averageCib: readPriceValue(cib.value, cib.url),
-        averageNew: readPriceValue(newValue.value, newValue.url),
-        averageStandard: readPriceValue(standard.value, standard.url),
-        averageLimited: readPriceValue(limited.value, limited.url),
-        averageChangePercent,
-        soldRangeMin,
-        soldRangeMax,
-        soldRangeByCondition: parsedSoldRangeByCondition,
-      };
-    } catch {
-      return {
-        ...empty,
-        kind: item.category === 'Games' ? 'game' : item.category === 'Music' ? 'music' : 'unknown',
-      };
-    }
+  function priceSourceNote(entry: DetailPriceEntry, data: DetailPriceData): string {
+    if (entry.manual) return 'Price you entered';
+    if (entry.value === null) return 'No price yet';
+    if (data.source === 'ebay') return data.basis === 'sold' ? 'eBay sold median' : 'eBay asking median';
+    if (data.source === 'pricecharting') return 'PriceCharting guide value';
+    if (data.source === 'discogs') return data.estimate ? 'Estimate from Discogs asking prices' : 'Discogs lowest asking price';
+    return 'Saved price';
   }
 
   function formatPrice(value: number | null): string {
@@ -3181,64 +3148,9 @@
     return `${arrow} ${Math.abs(value).toFixed(2)}%`;
   }
 
-  function soldRangeDisplay(minValue: number | null, maxValue: number | null): string {
-    if (minValue == null || maxValue == null) return '—';
-    return `${formatPrice(minValue)} - ${formatPrice(maxValue)}`;
-  }
-
-  function soldRangeByConditionDisplay(data: DetailPriceData, key: string): string {
-    const range = data.soldRangeByCondition[key];
-    if (!range) return '—';
-    return `${formatPrice(range.min)} - ${formatPrice(range.max)}`;
-  }
-
   function openPriceSource(url: string | null) {
     if (!url) return;
     window.open(url, '_blank', 'noopener,noreferrer');
-  }
-
-  function detailPriceSummaryEntries(item: MediaItem | null, data: DetailPriceData): DetailPriceSummaryEntry[] {
-    if (item?.category === 'Games') {
-      return [
-        { label: 'LOOSE', value: data.averageLoose.value, url: data.averageLoose.url, colorClass: 'loose' },
-        { label: 'CIB', value: data.averageCib.value, url: data.averageCib.url, colorClass: 'cib' },
-        { label: 'NEW', value: data.averageNew.value, url: data.averageNew.url, colorClass: 'new' },
-      ];
-    }
-
-    if (item?.category === 'Music') {
-      return [
-        { label: 'STANDARD', value: data.averageStandard.value, url: data.averageStandard.url, colorClass: 'standard' },
-        { label: 'LIMITED ED.', value: data.averageLimited.value, url: data.averageLimited.url, colorClass: 'limited' },
-      ];
-    }
-
-    return [];
-  }
-
-  function detailPriceChangeEntries(item: MediaItem | null, data: DetailPriceData): { label: string; percent: number | null; colorClass: string }[] {
-    if (item?.category === 'Games') {
-      const base = data.averageLoose.value;
-      const cibPct = (base != null && base > 0 && data.averageCib.value != null)
-        ? ((data.averageCib.value - base) / base) * 100 : null;
-      const newPct = (base != null && base > 0 && data.averageNew.value != null)
-        ? ((data.averageNew.value - base) / base) * 100 : null;
-      return [
-        { label: 'LOOSE', percent: null, colorClass: 'loose' },
-        { label: 'CIB', percent: cibPct, colorClass: 'cib' },
-        { label: 'NEW', percent: newPct, colorClass: 'new' },
-      ];
-    }
-    if (item?.category === 'Music') {
-      const base = data.averageStandard.value;
-      const limitedPct = (base != null && base > 0 && data.averageLimited.value != null)
-        ? ((data.averageLimited.value - base) / base) * 100 : null;
-      return [
-        { label: 'STANDARD', percent: null, colorClass: 'standard' },
-        { label: 'LIMITED ED.', percent: limitedPct, colorClass: 'limited' },
-      ];
-    }
-    return [];
   }
 
   function formatFetchDate(value: string | null | undefined): string {
@@ -3260,8 +3172,8 @@
     return `$${value.toFixed(2)}`;
   }
 
-  function sumCollectionCibOrStandard(items: MediaItem[], preferMusicStandard: boolean): number {
-    return items.reduce((sum, item) => sum + collectionPrice(item, preferMusicStandard), 0);
+  function sumCollectionValue(items: MediaItem[]): number {
+    return items.reduce((sum, item) => sum + collectionPrice(item), 0);
   }
 
   function isBlankTextValue(value: string | null | undefined): boolean {
@@ -3292,7 +3204,42 @@
   }
 
   function isEmptyPriceData(item: MediaItem): boolean {
-    return isBlankTextValue(item.price_data_json);
+    return hasNoPrices(item.price_data_json);
+  }
+
+  function priceRunSummary(key: FetchToolKey, days: number, scope: string, library: MediaItem[], games: MediaItem[], music: MediaItem[]): string {
+    const category = key === 'gamePrice' ? 'Games' : 'Music';
+    const platform = category === 'Games' ? scope : 'all';
+    const items = [
+      ...library.filter((item) => item.category === category && (platform === 'all' || item.platform === platform)),
+      ...(platform === 'all' ? category === 'Games' ? games : music : []),
+    ];
+    const empty = items.filter(isEmptyPriceData).length;
+    const stale = items.filter((item) => isStalePrice(item.price_last_fetched_at, days || 30)).length;
+    const limit = category === 'Games' ? ` Each run handles up to ${GAME_PRICE_RUN_LIMIT}.` : '';
+    return `${empty} empty · ${stale} older than ${days || 30} days · ${items.length} total.${limit}`;
+  }
+
+  function providerSummary(key: FetchToolKey, status: PricingStatus | null): string {
+    if (!status) return '';
+    const paused = (seconds: number) => seconds > 0 ? ` (paused ${Math.ceil(seconds / 60)} min)` : '';
+    const ebay = status.ebay.configured
+      ? `eBay: ${status.ebay.calls_today} of ${status.ebay.daily_limit} calls used today${paused(status.ebay.blocked_seconds)}`
+      : 'eBay: no API keys yet';
+    const other = key === 'musicPrice'
+      ? `Discogs: ${status.discogs.configured ? 'ready' : 'no token'}${paused(status.discogs.blocked_seconds)}`
+      : status.ebay.configured ? '' : `PriceCharting: ${status.pricecharting.blocked_seconds > 0 ? '' : 'ready'}${paused(status.pricecharting.blocked_seconds)}`;
+    return [ebay, other].filter(Boolean).join(' · ');
+  }
+
+  async function loadPricingStatus() {
+    try {
+      const response = await fetch(apiPath('/api/pricing/status'), { headers: mediaHeaders() });
+      const payload = response.ok ? await response.json() : null;
+      pricingStatus = payload?.ebay && payload.discogs && payload.pricecharting ? payload : null;
+    } catch {
+      pricingStatus = null;
+    }
   }
 
   function resetFetchToolState(key: FetchToolKey) {
@@ -3353,6 +3300,7 @@
     fetchToolsOpen = true;
     adminError = '';
     adminMessage = '';
+    void loadPricingStatus();
   }
 
   async function readFetchToolResponse(response: Response) {
@@ -3443,7 +3391,7 @@
       || JSON.stringify(items.find((entry) => entry.wishlistId === item.wishlistId)) !== JSON.stringify(item);
   }
 
-  async function runFetchTool(key: FetchToolKey, includePopulated: boolean) {
+  async function runFetchTool(key: FetchToolKey, includePopulated: boolean, staleDays = 0) {
     if (!isAdmin || fetchToolsBusy) return;
     const runId = ++fetchToolsRunId;
 
@@ -3515,13 +3463,31 @@
     fetchToolsBusy = true;
     resetFetchToolState(key);
 
-    const libraryTargets = allMedia.filter((item) => item.category === spec.category)
+    let libraryTargets = allMedia.filter((item) => item.category === spec.category)
       .filter((item) => spec.category !== 'Games' || consoleScope === 'all' || item.platform === consoleScope)
-      .filter((item) => includePopulated || spec.isEmpty(item));
+      .filter((item) => staleDays ? isStalePrice(item.price_last_fetched_at, staleDays) : includePopulated || spec.isEmpty(item));
     const wishlistPool = spec.category === 'Games' ? gameWishlist : musicWishlist;
     // Console scope only narrows game library runs; wishlists stay part of the all-libraries scope only.
-    const wishlistTargets = (consoleScope === 'all' ? wishlistPool : [])
-      .filter((item) => includePopulated || spec.isEmptyWishlist(item));
+    let wishlistTargets = (consoleScope === 'all' ? wishlistPool : [])
+      .filter((item) => staleDays ? isStalePrice(item.price_last_fetched_at, staleDays) : includePopulated || spec.isEmptyWishlist(item));
+    if (staleDays) {
+      // Oldest first, so a limited run works through the backlog.
+      const age = (item: MediaItem) => Date.parse(item.price_last_fetched_at ?? '') || 0;
+      libraryTargets = [...libraryTargets].sort((a, b) => age(a) - age(b));
+      wishlistTargets = [...wishlistTargets].sort((a, b) => age(a) - age(b));
+    }
+    let deferred = 0;
+    if (key === 'gamePrice') {
+      // Small runs keep PriceCharting traffic low; items not yet tried this session go first.
+      const tried = (id: string) => gamePriceAttempts.has(id) ? 1 : 0;
+      libraryTargets = [...libraryTargets].sort((a, b) => tried(`library-${a.id}`) - tried(`library-${b.id}`));
+      wishlistTargets = [...wishlistTargets].sort((a, b) => tried(`wishlist-${a.wishlistId}`) - tried(`wishlist-${b.wishlistId}`));
+      const matched = libraryTargets.length + wishlistTargets.length;
+      libraryTargets = libraryTargets.slice(0, GAME_PRICE_RUN_LIMIT);
+      wishlistTargets = wishlistTargets.slice(0, GAME_PRICE_RUN_LIMIT - libraryTargets.length);
+      deferred = matched - libraryTargets.length - wishlistTargets.length;
+    }
+    let providerRefused = false;
     const total = libraryTargets.length + wishlistTargets.length;
 
     if (total === 0) {
@@ -3531,7 +3497,7 @@
         processed: 0,
         progress: 100,
         showProgress: false,
-        statusText: `No ${includePopulated ? '' : 'empty '}${spec.label} targets found.`,
+        statusText: `No ${staleDays ? 'out-of-date ' : includePopulated ? '' : 'empty '}${spec.label} targets found.`,
         errorText: '',
       });
       fetchToolsBusy = false;
@@ -3540,7 +3506,7 @@
 
     updateFetchToolState(key, {
       running: true,
-      runningAction: includePopulated ? 'all' : 'empty',
+      runningAction: staleDays ? 'stale' : includePopulated ? 'all' : 'empty',
       total,
       processed: 0,
       progress: 0,
@@ -3558,6 +3524,7 @@
     for (const item of libraryTargets) {
       if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
       const activityKey = `library-${item.id}`;
+      if (key === 'gamePrice') gamePriceAttempts.add(activityKey);
       upsertFetchToolActivity(key, activityKey, item.title, 'running', `Processing ${processed + 1}/${total}...`);
       let activityStatus: FetchToolActivityEntry['status'] = 'success';
       let activityMessage = `No updates needed (${processed + 1}/${total}).`;
@@ -3580,6 +3547,7 @@
         }
         const payload = await readFetchToolResponse(response);
         if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
+        providerRefused = spec.mode === 'price' && response.status === 503;
         if (!response.ok) {
           errors += 1;
           const message = payload?.detail || `Could not fetch ${spec.label} for ${item.title}.`;
@@ -3613,7 +3581,7 @@
         updatedCount,
         statusText: `Processing ${processed}/${total}... Updated ${updatedCount}.`,
       });
-      if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
+      if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen || providerRefused) break;
       await sleep(1100);
     }
 
@@ -3621,7 +3589,7 @@
       void Promise.all([loadAllMedia(), loadMedia()]);
       return;
     }
-    if (fetchToolsCancelRequested || !fetchToolsOpen || processed < libraryTargets.length) {
+    if (fetchToolsCancelRequested || !fetchToolsOpen || providerRefused || processed < libraryTargets.length) {
       updateFetchToolState(key, {
         running: false,
         runningAction: null,
@@ -3632,24 +3600,33 @@
       return;
     }
 
-    if (wishlistTargets.length) {
+    if (wishlistTargets.length && !providerRefused) {
       const wishlistKind = spec.category === 'Games' ? 'games' : 'music';
       for (const item of wishlistTargets) {
         if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
         const activityKey = `wishlist-${item.wishlistId}`;
+        if (key === 'gamePrice') gamePriceAttempts.add(activityKey);
         upsertFetchToolActivity(key, activityKey, item.title, 'running', `Processing ${processed + 1}/${total}...`);
         let activityStatus: FetchToolActivityEntry['status'] = 'success';
         let activityMessage = `No updates needed (${processed + 1}/${total}).`;
+        const priceRequest = JSON.stringify({
+          title: item.title,
+          category: item.category,
+          platform: item.platform ?? selectedConsole ?? '',
+          artist: item.artist ?? '',
+          notes: item.notes,
+          owned_edition: item.owned_edition ?? undefined,
+          wishlist_id: item.wishlistId,
+          price_data_json: item.price_data_json ?? undefined,
+        });
         try {
           if (wishlistKind === 'games') {
-            const response = await fetch(apiPath(spec.mode === 'price' ? '/api/pricing/game-data' : '/api/launchbox/game-data'), {
+            const response = await fetch(apiPath(spec.mode === 'price' ? '/api/pricing/fetch-wishlist' : '/api/launchbox/game-data'), {
               method: 'POST',
               headers: mediaHeaders(),
-              body: JSON.stringify(
-                spec.mode === 'price'
-                  ? { title: item.title, platform: item.platform ?? selectedConsole ?? '' }
-                  : { title: item.title, platform: item.platform ?? selectedConsole ?? '', item_id: null },
-              ),
+              body: spec.mode === 'price'
+                ? priceRequest
+                : JSON.stringify({ title: item.title, platform: item.platform ?? selectedConsole ?? '', item_id: null }),
             });
             if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
             if (response.status === 401) {
@@ -3660,6 +3637,7 @@
             }
             const payload = await readFetchToolResponse(response);
             if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
+            providerRefused = spec.mode === 'price' && response.status === 503;
             if (response.ok && wishlistFetchTargetChanged(wishlistKind, item)) {
               errors += 1;
               activityStatus = 'error';
@@ -3687,15 +3665,13 @@
               activityMessage = message;
             }
           } else {
-            const response = await fetch(apiPath(spec.mode === 'price' ? '/api/pricing/music-data' : '/api/fetch-tools/music-preview'), {
+            const response = await fetch(apiPath(spec.mode === 'price' ? '/api/pricing/fetch-wishlist' : '/api/fetch-tools/music-preview'), {
               method: 'POST',
               headers: mediaHeaders(),
-              body: JSON.stringify({
+              body: spec.mode === 'price' ? priceRequest : JSON.stringify({
                 title: item.title, artist: item.artist ?? '', notes: item.notes,
-                ...(spec.mode === 'price' ? {} : {
-                  mode: spec.mode, force: includePopulated, genre: item.genre, cover_image: item.cover_image,
-                  release_date: item.release_date, year_released: item.year_released,
-                }),
+                mode: spec.mode, force: includePopulated, genre: item.genre, cover_image: item.cover_image,
+                release_date: item.release_date, year_released: item.year_released,
               }),
             });
             if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
@@ -3707,6 +3683,7 @@
             }
             const payload = await readFetchToolResponse(response);
             if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
+            providerRefused = spec.mode === 'price' && response.status === 503;
             if (response.ok) {
               const nextItem = spec.mode === 'price'
                 ? applyPriceFetchToWishlistItem(item, payload)
@@ -3753,7 +3730,7 @@
           updatedCount,
           statusText: `Processing ${processed}/${total}... Updated ${updatedCount}.`,
         });
-        if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen) break;
+        if (runId !== fetchToolsRunId || fetchToolsCancelRequested || !fetchToolsOpen || providerRefused) break;
         await sleep(1100);
       }
     }
@@ -3762,7 +3739,7 @@
       void Promise.all([loadAllMedia(), loadMedia()]);
       return;
     }
-    if (fetchToolsCancelRequested || !fetchToolsOpen || processed < total) {
+    if (fetchToolsCancelRequested || !fetchToolsOpen || providerRefused || processed < total) {
       updateFetchToolState(key, {
         running: false,
         runningAction: null,
@@ -3778,7 +3755,7 @@
       runningAction: null,
       progress: 100,
       updatedCount,
-      statusText: `Done. Updated ${updatedCount}/${total}.`,
+      statusText: `Done. Updated ${updatedCount}/${total}.${deferred ? ` ${deferred} more left for a later run.` : ''}`,
       errorText: errors > 0
         ? `${errors} item${errors === 1 ? '' : 's'} failed. Latest error: ${fetchToolStates[key].errorText}`
         : fetchToolStates[key].errorText,
@@ -3828,9 +3805,13 @@
   function applyOwnedPriceResult(id: number, price: ReturnType<typeof readPriceResult>) {
     allMedia = allMedia.map((entry) => entry.id === id ? { ...entry, ...price } : entry);
     media = media.map((entry) => entry.id === id ? { ...entry, ...price } : entry);
-    collectionIndex = collectionIndex.map((entry) => entry.id === id
-      ? { ...entry, priceValue: collectionPrice(price, entry.category === 'Music') }
-      : entry);
+    const updated = allMedia.find((entry) => entry.id === id) ?? media.find((entry) => entry.id === id)
+      ?? (selectedItem?.id === id ? { ...selectedItem, ...price } : undefined);
+    if (updated) {
+      collectionIndex = collectionIndex.map((entry) => entry.id === id
+        ? { ...entry, priceValue: collectionPrice(updated) }
+        : entry);
+    }
     if (selectedItem?.id === id && !isWishlistMediaItem(selectedItem)) {
       selectedItem = { ...selectedItem, ...price };
     }
@@ -3859,6 +3840,9 @@
             platform: selectedWishlistItem.platform,
             artist: selectedWishlistItem.artist,
             notes: selectedWishlistItem.notes,
+            owned_edition: selectedWishlistItem.owned_edition ?? undefined,
+            wishlist_id: selectedWishlistItem.wishlistId,
+            price_data_json: selectedWishlistItem.price_data_json ?? undefined,
           })
           : undefined,
       });
@@ -3918,7 +3902,7 @@
     const value = manualPriceSource.trim();
     priceAlternativesError = '';
     if (priceAlternativesKind === 'game') {
-      if (!/^https:\/\/www\.pricecharting\.com\/game\/[a-z0-9-]+\/[a-z0-9-]+\/?(?:\?.*)?$/.test(value)) {
+      if (!/^https:\/\/www\.pricecharting\.com\/game\/(?:[a-z0-9%][a-z0-9%'&()!,.+:_-]*)\/(?:[a-z0-9%][a-z0-9%'&()!,.+:_-]*)\/?(?:\?.*)?$/i.test(value)) {
         priceAlternativesError = 'Enter an HTTPS www.pricecharting.com/game/… product URL.';
         return;
       }
@@ -4009,6 +3993,10 @@
         artist,
         product_url: isGame ? candidate.product_url : undefined,
         release_id: !isGame ? candidate.release_id : undefined,
+        notes: detailIsWishlist ? selectedWishlistItem?.notes : undefined,
+        owned_edition: detailIsWishlist ? selectedWishlistItem?.owned_edition ?? undefined : undefined,
+        wishlist_id: detailIsWishlist ? selectedWishlistItem?.wishlistId : undefined,
+        price_data_json: detailIsWishlist ? selectedWishlistItem?.price_data_json ?? undefined : undefined,
       };
 
       const response = await fetch(endpoint, {
@@ -6777,6 +6765,10 @@
       disc_image: item.disc_image ?? null,
       notes: item.notes ?? '',
       starRating: item.star_rating ?? null,
+      ownedEdition: item.owned_edition ?? '',
+      manualPrices: {},
+      forgetListing: false,
+      priceSettings: {},
     };
     adminPublisherChoice = '';
     adminGameGenreChoice = '';
@@ -6784,6 +6776,83 @@
     adminCustomMusicGenre = '';
     launchboxManualUrl = '';
     wishlistEditingId = null;
+  }
+
+  // Returns null when a typed price is not a valid amount.
+  function editedPriceData(current: string | null | undefined): { price_data_json?: string } | null {
+    const data = parsePriceData(current);
+    const manual: Partial<Record<Edition, number>> = {};
+    let changed = adminForm.forgetListing;
+    const amount = (text: string) => {
+      const typed = text.trim().replace(/[$,]/g, '');
+      if (!typed) return null;
+      return /^(\d+(\.\d*)?|\.\d+)$/.test(typed) ? Math.round(Number(typed) * 100) / 100 : undefined;
+    };
+    for (const { id } of editionsFor(adminForm.category)) {
+      const saved = manualValue(data, id);
+      const typed = adminForm.manualPrices[id];
+      if (typed === undefined) {
+        if (saved !== null) manual[id] = saved;
+        continue;
+      }
+      const value = amount(typed);
+      if (value === undefined) return null;
+      if (value !== null) manual[id] = value;
+      if (value !== saved) changed = true;
+    }
+    const settings: PriceSettings = {};
+    const typedBarcode = adminForm.priceSettings?.barcode;
+    if (typedBarcode !== undefined) {
+      const barcode = barcodeDigits(typedBarcode);
+      if (barcode !== barcodeDigits(typeof data.barcode === 'string' ? data.barcode : '')) {
+        settings.barcode = barcode;
+        changed = true;
+      }
+    }
+    const typedTarget = adminForm.priceSettings?.target;
+    if (typedTarget !== undefined) {
+      const target = amount(typedTarget);
+      if (target === undefined) return null;
+      if (target !== targetPrice(data)) {
+        settings.target = target;
+        changed = true;
+      }
+    }
+    if (!changed || (adminForm.category !== 'Games' && adminForm.category !== 'Music')) return {};
+    return { price_data_json: withManualPrices(current, adminForm.category, manual, adminForm.forgetListing, settings) };
+  }
+
+  function barcodeProblem(): string {
+    const barcode = barcodeDigits(adminForm.priceSettings?.barcode ?? '');
+    return barcode && !/^\d{8,14}$/.test(barcode) ? 'A barcode has 8 to 14 digits.' : '';
+  }
+
+  async function saveDetailPriceData(priceDataJson: string): Promise<boolean> {
+    if (!detailItem || !adminToken) return false;
+    if (detailIsWishlist) {
+      if (!selectedWishlistItem) return false;
+      return updateWishlistMediaItem(selectedWishlistItem, { ...selectedWishlistItem, price_data_json: priceDataJson });
+    }
+    const item = detailItem;
+    const payload: Omit<MediaItem, GameArtField> & Partial<Pick<MediaItem, GameArtField>> = {
+      ...item, price_data_json: priceDataJson,
+    };
+    omitUnchangedArtwork(payload, item, apiPath);
+    try {
+      const response = await fetch(apiPath(`/api/media/${item.id}`), {
+        method: 'PUT',
+        headers: mediaHeaders(),
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) return false;
+      applyOwnedPriceResult(item.id, {
+        price_data_json: priceDataJson,
+        price_last_fetched_at: item.price_last_fetched_at as string,
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async function adminLogin() {
@@ -6943,11 +7012,23 @@
 
     const normalizedTitle = normalizeGameTitle(adminForm.title);
 
-    adminBusy = true;
     const existingItem = adminForm.id !== null && adminContextItem?.id === adminForm.id && !isWishlistMediaItem(adminContextItem)
       ? adminContextItem : null;
+    // A price fetch may have run since editing started, so merge into the newest copy.
+    const latestItem = allMedia.find((entry) => entry.id === adminForm.id) ?? existingItem;
+    const priceData = editedPriceData(latestItem?.price_data_json);
+    if (!priceData || barcodeProblem()) {
+      adminError = barcodeProblem() || 'Enter prices as numbers, for example 24.99.';
+      return;
+    }
+    const ownedEdition = editionsFor(adminForm.category).some(({ id }) => id === adminForm.ownedEdition)
+      ? adminForm.ownedEdition : null;
+
+    adminBusy = true;
     const payload: Omit<MediaItem, 'id' | GameArtField> & Partial<Pick<MediaItem, GameArtField>> = {
       ...createMediaFormPayload(isGames ? 'games' : 'music', existingItem),
+      ...priceData,
+      owned_edition: ownedEdition,
       title: existingItem && adminForm.title === existingItem.title
         ? existingItem.title : normalizedTitle || adminForm.title.trim(),
     };
@@ -8283,6 +8364,9 @@
                     </span>
                   {/if}
                   <span class="library-title">{item.title}</span>
+                  {#if isWishlistMediaItem(item) && targetReached(item)}
+                    <span class="library-target-badge">At your price</span>
+                  {/if}
                 </button>
               {/each}
             {/if}
@@ -8447,13 +8531,13 @@
               <div class="details-price-header-main">
                 <h3 class="details-price-title">PRICE</h3>
                 <div class="details-price-summary" aria-label="Price summary">
-                  {#each detailPriceSummary as entry, index}
+                  {#each detailPriceData.entries as entry, index}
                     {#if index > 0}
                       <span class="details-price-summary-divider" aria-hidden="true"></span>
                     {/if}
-                    <button type="button" class="details-price-summary-chip" on:click={() => openPriceSource(entry.url)} disabled={!entry.url}>
-                      <span class="details-price-summary-label">{entry.label}</span>
-                      <span class="details-price-summary-value price-color--{entry.colorClass}">{formatPrice(entry.value)}</span>
+                    <button type="button" class="details-price-summary-chip" class:is-owned={entry.owned} on:click={() => openPriceSource(entry.url)} disabled={!entry.url}>
+                      <span class="details-price-summary-label">{entry.label}{#if entry.owned}<span class="visually-hidden"> (your copy)</span>{/if}</span>
+                      <span class="details-price-summary-value price-color--{entry.edition}">{formatPrice(entry.value)}</span>
                     </button>
                   {/each}
                 </div>
@@ -8467,37 +8551,50 @@
               ><span class="details-price-toggle-icon" class:is-expanded={detailPriceExpanded}>▼</span></button>
             </div>
 
+            {#if priceFetches(detailItem.price_data_json, detailItem.price_last_fetched_at).length}
+              <p class="details-price-fetched">
+                {#each priceFetches(detailItem.price_data_json, detailItem.price_last_fetched_at) as fetched}
+                  <span class:is-out-of-date={fetched.outOfDate}>{fetched.label} prices fetched {formatFetchDate(fetched.at)}{fetched.outOfDate ? ' · may be out of date' : ''}</span>
+                {/each}
+                {#if discogsPageUrl(detailItem.price_data_json)}
+                  <span><a href={discogsPageUrl(detailItem.price_data_json)} target="_blank" rel="noopener">Data provided by Discogs.</a></span>
+                {/if}
+              </p>
+            {/if}
+            {#if detailIsWishlist && targetPrice(parsePriceData(detailItem.price_data_json)) !== null}
+              <p class="details-price-target" class:is-reached={targetReached(detailItem)}>
+                Target {formatPrice(targetPrice(parsePriceData(detailItem.price_data_json)))}{targetReached(detailItem) ? ' · At or below your target' : ''}
+              </p>
+            {/if}
+
             {#if detailPriceExpanded}
               <div class="details-price-body">
                 <div class="details-price-row">
                   <div class="details-price-metric">
-                    <p class="details-price-metric-label">{detailItem.category === 'Games' ? 'GUIDE VALUE' : 'ASKING PRICE ESTIMATE'}</p>
-                    {#if detailItem.category === 'Games'}
-                      <div class="details-price-conditions details-price-conditions--game">
-                        <button type="button" class="price-chip price-chip--loose" on:click={() => openPriceSource(detailPriceData.averageLoose.url)}>
-                          <span class="price-chip-value">{formatPrice(detailPriceData.averageLoose.value)}</span>
-                          <span class="price-chip-label">LOOSE</span>
+                    <p class="details-price-metric-label">YOUR COPY</p>
+                    {#if detailPriceData.owned}
+                      <p class="details-price-range price-color--{detailPriceData.owned.edition}">{formatPrice(detailPriceData.owned.value)}</p>
+                      <p class="details-price-owned-edition">{editionLabel(detailItem.category, detailPriceData.owned.edition)}</p>
+                      <p class="details-price-last-fetch">{priceSourceNote(detailPriceData.owned, detailPriceData)}</p>
+                    {/if}
+                  </div>
+
+                  <div class="details-price-divider" aria-hidden="true"></div>
+
+                  <div class="details-price-metric">
+                    <p class="details-price-metric-label">{detailPriceData.source === 'ebay'
+                      ? (detailPriceData.basis === 'sold' ? 'EBAY SOLD' : 'EBAY ASKING')
+                      : detailItem.category === 'Games' ? 'GUIDE VALUE' : 'ASKING PRICE ESTIMATE'}</p>
+                    <div class="details-price-conditions">
+                      {#each detailPriceData.entries as entry}
+                        <button type="button" class="price-chip price-chip--{entry.edition}" class:is-owned={entry.owned} disabled={!entry.url} on:click={() => openPriceSource(entry.url)}>
+                          <span class="price-chip-value">{formatPrice(entry.value)}</span>
+                          <span class="price-chip-label">{entry.label}{entry.manual ? ' *' : ''}</span>
                         </button>
-                        <button type="button" class="price-chip price-chip--cib" on:click={() => openPriceSource(detailPriceData.averageCib.url)}>
-                          <span class="price-chip-value">{formatPrice(detailPriceData.averageCib.value)}</span>
-                          <span class="price-chip-label">CIB</span>
-                        </button>
-                        <button type="button" class="price-chip price-chip--new" on:click={() => openPriceSource(detailPriceData.averageNew.url)}>
-                          <span class="price-chip-value">{formatPrice(detailPriceData.averageNew.value)}</span>
-                          <span class="price-chip-label">NEW</span>
-                        </button>
-                      </div>
-                    {:else}
-                      <div class="details-price-conditions details-price-conditions--music">
-                        <button type="button" class="price-chip price-chip--standard" on:click={() => openPriceSource(detailPriceData.averageStandard.url)}>
-                          <span class="price-chip-value">{formatPrice(detailPriceData.averageStandard.value)}</span>
-                          <span class="price-chip-label">STANDARD</span>
-                        </button>
-                        <button type="button" class="price-chip price-chip--limited" on:click={() => openPriceSource(detailPriceData.averageLimited.url)}>
-                          <span class="price-chip-value">{formatPrice(detailPriceData.averageLimited.value)}</span>
-                          <span class="price-chip-label">LIMITED ED.</span>
-                        </button>
-                      </div>
+                      {/each}
+                    </div>
+                    {#if detailPriceData.entries.some((entry) => entry.manual)}
+                      <p class="details-price-last-fetch">* Entered by hand</p>
                     {/if}
                   </div>
 
@@ -8507,58 +8604,43 @@
                     <p class="details-price-metric-label">CONDITION PREMIUM</p>
                     <p class="details-price-last-fetch">Compared with {detailItem.category === 'Games' ? 'loose' : 'standard'}; not historical price movement.</p>
                     <div class="details-price-change-list">
-                      {#each detailPriceChangeEntries(detailItem, detailPriceData) as cEntry, ci}
-                        {#if ci > 0}
+                      {#each detailPriceData.entries.slice(1) as entry, index}
+                        {#if index > 0}
                           <span class="details-price-change-divider" aria-hidden="true"></span>
                         {/if}
                         <div class="details-price-change-row">
-                          <span class="details-price-change-row-label price-color--{cEntry.colorClass}">{cEntry.label}</span>
+                          <span class="details-price-change-row-label price-color--{entry.edition}">{entry.label}</span>
                           <span
                             class="details-price-change-row-value"
-                            class:is-up={cEntry.percent !== null && cEntry.percent >= 0}
-                            class:is-down={cEntry.percent !== null && cEntry.percent < 0}
-                          >{cEntry.percent === null ? '—' : formatPercentChange(cEntry.percent)}</span>
+                            class:is-up={entry.premium !== null && entry.premium >= 0}
+                            class:is-down={entry.premium !== null && entry.premium < 0}
+                          >{entry.premium === null ? '—' : formatPercentChange(entry.premium)}</span>
                         </div>
                       {/each}
                     </div>
                   </div>
-
-                  <div class="details-price-divider" aria-hidden="true"></div>
-
-                  <div class="details-price-metric">
-                    <p class="details-price-metric-label">SOLD RANGE</p>
-                    <p class="details-price-last-fetch">Unavailable unless verified sale records are supplied.</p>
-                    {#if detailItem.category === 'Games'}
-                      <div class="details-price-conditions details-price-conditions--game">
-                        <div class="price-chip price-chip--loose">
-                          <span class="price-chip-value">{soldRangeByConditionDisplay(detailPriceData, 'loose')}</span>
-                          <span class="price-chip-label">LOOSE</span>
-                        </div>
-                        <div class="price-chip price-chip--cib">
-                          <span class="price-chip-value">{soldRangeByConditionDisplay(detailPriceData, 'cib')}</span>
-                          <span class="price-chip-label">CIB</span>
-                        </div>
-                        <div class="price-chip price-chip--new">
-                          <span class="price-chip-value">{soldRangeByConditionDisplay(detailPriceData, 'new')}</span>
-                          <span class="price-chip-label">NEW</span>
-                        </div>
-                      </div>
-                    {:else if detailItem.category === 'Music'}
-                      <div class="details-price-conditions details-price-conditions--music">
-                        <div class="price-chip price-chip--standard">
-                          <span class="price-chip-value">{soldRangeByConditionDisplay(detailPriceData, 'standard')}</span>
-                          <span class="price-chip-label">STANDARD</span>
-                        </div>
-                        <div class="price-chip price-chip--limited">
-                          <span class="price-chip-value">{soldRangeByConditionDisplay(detailPriceData, 'limited')}</span>
-                          <span class="price-chip-label">LIMITED ED.</span>
-                        </div>
-                      </div>
-                    {:else}
-                      <p class="details-price-range">{soldRangeDisplay(detailPriceData.soldRangeMin, detailPriceData.soldRangeMax)}</p>
-                    {/if}
-                  </div>
                 </div>
+
+                <p class="details-price-links">
+                  <a href={priceSearchUrl(detailItem.category, detailItem.title, detailItem.category === 'Games' ? detailItem.platform : detailItem.artist)} target="_blank" rel="noopener noreferrer">
+                    Look up on {detailItem.category === 'Games' ? 'PriceCharting' : 'Discogs'} ↗
+                  </a>
+                </p>
+
+                <PriceHistoryPanel
+                  subject={detailIsWishlist && selectedWishlistItem ? `wishlist:${selectedWishlistItem.wishlistId}` : `media:${detailItem.id}`}
+                  category={detailItem.category === 'Music' ? 'Music' : 'Games'}
+                  title={detailItem.title}
+                  owner={(detailItem.category === 'Games' ? detailItem.platform : detailItem.artist) ?? ''}
+                  priceDataJson={detailItem.price_data_json}
+                  ownedEdition={detailPriceData.owned?.edition ?? null}
+                  fetchedAt={detailItem.price_last_fetched_at}
+                  {apiPath}
+                  token={adminToken}
+                  {isAdmin}
+                  onSaveData={saveDetailPriceData}
+                  onRefresh={fetchDetailPriceData}
+                />
 
                 {#if isAdmin}
                   <div class="details-price-admin">
@@ -8586,7 +8668,9 @@
                       <label for="manual-price-source">{priceAlternativesKind === 'game' ? 'Public PriceCharting product URL' : 'Discogs release ID or URL'}</label>
                       <input id="manual-price-source" type="text" bind:value={manualPriceSource} />
                       <button type="button" disabled={detailPriceFetchBusy || !manualPriceSource.trim()} on:click={applyManualPriceSource}>Use exact pricing source</button>
-                      <p class="details-price-last-fetch">Public pages may be blocked. Discogs requires a backend token. Asking prices are not verified sale prices.</p>
+                      <p class="details-price-last-fetch">{priceAlternativesKind === 'game'
+                        ? 'PriceCharting often blocks automated requests. If this fails, open the item there and type the prices under Edit.'
+                        : 'Discogs requires a backend token. Asking prices are not verified sale prices.'} The source you pick is remembered for this item.</p>
                       {#if priceAlternativesError}
                         <p class="details-price-alternatives-error">{priceAlternativesError}</p>
                       {:else if !priceAlternativesBusy && priceAlternatives.length === 0}
@@ -9547,6 +9631,21 @@
                   <p class="admin-step">1. Identify the {adminForm.category === 'Games' ? 'game' : 'album'}</p>
                   {@render adminTitleField()}
                   {@render adminMetadataFields()}
+                  {#if adminForm.category === 'Games' || adminForm.category === 'Music'}
+                    <PriceEditionFields
+                      category={adminForm.category}
+                      title={adminForm.title}
+                      owner={adminForm.category === 'Games' ? adminForm.platform : adminForm.artist}
+                      tags={adminForm.tags}
+                      priceDataJson={!wishlistCreating && isWishlistMediaItem(adminContextItem) ? adminContextItem.price_data_json : null}
+                      bind:ownedEdition={adminForm.ownedEdition}
+                      bind:manualPrices={adminForm.manualPrices}
+                      bind:forgetListing={adminForm.forgetListing}
+                      settings={adminForm.priceSettings}
+                      onSettings={(value) => (adminForm.priceSettings = value)}
+                      showTarget
+                    />
+                  {/if}
                   <p class="admin-step">3. Review artwork and save</p>
                   {@render adminLoadedArtFields()}
                   <div class="form-actions">
@@ -9569,6 +9668,20 @@
                   <p class="admin-step">1. Identify the {adminForm.category === 'Games' ? 'game' : 'album'}</p>
                   {@render adminTitleField()}
                   {@render adminMetadataFields()}
+                  {#if adminForm.category === 'Games' || adminForm.category === 'Music'}
+                    <PriceEditionFields
+                      category={adminForm.category}
+                      title={adminForm.title}
+                      owner={adminForm.category === 'Games' ? adminForm.platform : adminForm.artist}
+                      tags={adminForm.tags}
+                      priceDataJson={(allMedia.find((entry) => entry.id === adminForm.id) ?? adminContextItem)?.price_data_json}
+                      bind:ownedEdition={adminForm.ownedEdition}
+                      bind:manualPrices={adminForm.manualPrices}
+                      bind:forgetListing={adminForm.forgetListing}
+                      settings={adminForm.priceSettings}
+                      onSettings={(value) => (adminForm.priceSettings = value)}
+                    />
+                  {/if}
                   <p class="admin-step">3. Review artwork and save</p>
                   {@render adminLoadedArtFields()}
                   <div class="form-actions">
@@ -9672,6 +9785,21 @@
                 disabled={fetchToolsBusy || fetchToolStates[tool.key].running}
               >{fetchToolStates[tool.key].running && fetchToolStates[tool.key].runningAction === 'all' ? 'Running' : 'Re-fetch All'}</button>
             </div>
+            {#if tool.key === 'gamePrice' || tool.key === 'musicPrice'}
+              <div class="fetch-tool-stale">
+                <label>Older than
+                  <input type="number" min="1" max="365" step="1" bind:value={priceStaleDays} aria-label="{tool.title}: days before a price is out of date" />
+                  days</label>
+                <button
+                  type="button"
+                  class="fetch-tool-button ghost"
+                  on:click={() => runFetchTool(tool.key, true, Math.max(1, Number(priceStaleDays) || 30))}
+                  disabled={fetchToolsBusy || fetchToolStates[tool.key].running}
+                >{fetchToolStates[tool.key].running && fetchToolStates[tool.key].runningAction === 'stale' ? 'Running' : 'Fetch Out of Date'}</button>
+                <p>{priceRunSummary(tool.key, priceStaleDays, tool.key === 'gamePrice' ? fetchToolConsoleScopes[tool.key] ?? 'all' : 'all', allMedia, gameWishlist, musicWishlist)}</p>
+                <p>{providerSummary(tool.key, pricingStatus)}</p>
+              </div>
+            {/if}
             <div class="fetch-tool-state" aria-live="polite">
               <p class="fetch-tool-status">{fetchToolStates[tool.key].statusText || 'Idle.'}</p>
               {#if fetchToolStates[tool.key].running || fetchToolStates[tool.key].showProgress}
@@ -9700,6 +9828,7 @@
             </div>
           </section>
         {/each}
+        <CollectionValuePanel {apiPath} token={adminToken} />
       </div>
     </div>
   </div>

@@ -203,7 +203,7 @@ class VinylReleaseTests(unittest.TestCase):
         self.assertEqual(caught.exception.status_code, 409)
         get.assert_not_called()
 
-    def test_price_fetch_uses_exact_discogs_release_or_requires_explicit_mapping(self):
+    def test_price_fetch_uses_exact_discogs_release_otherwise_estimates(self):
         item = main.MediaItem(title="Discovery", artist="Daft Punk", category="Music", genre="",
                               notes="Release: https://www.discogs.com/release/123")
         with patch.object(main, "fetch_discogs_release_price_data", return_value={"kind": "music"}) as get, patch.object(
@@ -211,10 +211,10 @@ class VinylReleaseTests(unittest.TestCase):
         ):
             main.fetch_price_data_for_item(item)
             get.assert_called_once_with(123)
-            item.notes = f"Release: https://musicbrainz.org/release/{self.release_id}"
-            with self.assertRaises(HTTPException) as caught:
-                main.fetch_price_data_for_item(item)
-        self.assertEqual(caught.exception.status_code, 409)
+        item.notes = f"Release: https://musicbrainz.org/release/{self.release_id}\nBarcode: 7 24384 96061 2"
+        with patch.object(main, "fetch_discogs_price_data", return_value={"kind": "music"}) as estimate:
+            main.fetch_price_data_for_item(item)
+        estimate.assert_called_once_with("Discovery", "Daft Punk", "724384960612")
 
     def test_preview_returns_selected_release_result_without_persisting(self):
         notes = f"Release: https://musicbrainz.org/release/{self.release_id}"

@@ -22,6 +22,7 @@ export interface MediaItem {
   star_rating: number | null;
   price_data_json?: string | null;
   price_last_fetched_at?: string | null;
+  owned_edition?: string | null;
 }
 
 export interface EditableSystem {

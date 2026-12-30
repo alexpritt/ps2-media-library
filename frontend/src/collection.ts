@@ -1,3 +1,4 @@
+import { editionValue, effectiveEdition, parsePriceData, type EditionItem } from './priceEditions';
 import type { MediaItem } from './types';
 
 export type GameArtField = 'cover_image' | 'spine_image' | 'disc_image';
@@ -19,20 +20,10 @@ const indexFields: (keyof Omit<CollectionIndexItem, 'priceValue'>)[] = [
   'rating', 'players', 'cooperative', 'artist', 'publisher', 'tags', 'notes', 'star_rating',
 ];
 
-export function collectionPrice(item: Pick<MediaItem, 'price_data_json'>, preferMusicStandard: boolean): number {
-  if (!item.price_data_json) return 0;
-  try {
-    const parsed: unknown = JSON.parse(item.price_data_json);
-    if (!parsed || typeof parsed !== 'object' || !('average' in parsed)
-      || !parsed.average || typeof parsed.average !== 'object') return 0;
-    const average = parsed.average as Record<string, unknown>;
-    const price = average[preferMusicStandard ? 'standard' : 'cib'];
-    if (!price || typeof price !== 'object' || !('value' in price)
-      || typeof price.value !== 'number' || !Number.isFinite(price.value)) return 0;
-    return price.value;
-  } catch {
-    return 0;
-  }
+export function collectionPrice(item: EditionItem): number {
+  const data = parsePriceData(item.price_data_json);
+  const edition = effectiveEdition(item, data);
+  return (edition && editionValue(data, edition)) || 0;
 }
 
 export async function fetchCollectionIndex(
@@ -76,7 +67,7 @@ export async function fetchVisibleCollectionPage(
     const item = data[index];
     if (!isCollectionItem(item) || !('price_data_json' in item) || !('price_last_fetched_at' in item)
       || indexFields.some((field) => item[field] !== entries[index][field])
-      || collectionPrice(item, item.category === 'Music') !== entries[index].priceValue) {
+      || collectionPrice(item) !== entries[index].priceValue) {
       throw new Error('The collection changed while loading. Refresh the library.');
     }
   }
@@ -139,7 +130,8 @@ export function isCollectionItem(value: unknown): value is MediaItem {
       'region', 'cover_image', 'spine_image', 'disc_image', 'tags', 'notes'].every((key) => nullableString(item[key]))
     && ['year_released', 'players', 'star_rating'].every((key) => nullableNumber(item[key]))
     && (item.price_data_json === undefined || nullableString(item.price_data_json))
-    && (item.price_last_fetched_at === undefined || nullableString(item.price_last_fetched_at));
+    && (item.price_last_fetched_at === undefined || nullableString(item.price_last_fetched_at))
+    && (item.owned_edition === undefined || nullableString(item.owned_edition));
 }
 
 export async function fetchCollection(

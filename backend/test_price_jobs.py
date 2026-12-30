@@ -29,7 +29,9 @@ def test_scheduled_refresh_limits_attempts_and_rotates_past_failures(tmp_path):
 
         with patch.object(main, "engine", engine), patch.object(main, "_pricing_refresh_cursor", None), patch.object(
             main, "_pricing_blocked_until", {}
-        ), patch.object(main, "fetch_and_store_price_data_for_item", side_effect=fail):
+        ), patch.object(main, "PRICE_AUTO_REFRESH_GAMES", True), patch.object(
+            main, "fetch_and_store_price_data_for_item", side_effect=fail
+        ):
             assert main.refresh_due_price_data(limit=2) == 1
             assert main.refresh_due_price_data(limit=2) == 0
         assert attempted == [1, 2, 3, 4]
@@ -60,6 +62,8 @@ def test_scheduled_refresh_skips_blocked_provider_but_continues_other_categories
         with patch.object(main, "engine", engine), patch.object(main, "_pricing_refresh_cursor", None), patch.object(
             main, "_pricing_blocked_until", {}
         ), patch.object(main.time, "monotonic", return_value=100), patch.object(
+            main, "PRICE_AUTO_REFRESH_GAMES", True
+        ), patch.object(
             main, "fetch_and_store_price_data_for_item", side_effect=fetch
         ):
             assert main.refresh_due_price_data(limit=3) == 1

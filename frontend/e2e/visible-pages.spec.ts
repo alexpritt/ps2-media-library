@@ -45,7 +45,7 @@ test('loads only visible metadata while searching and paging the full index', as
   await page.getByRole('button', { name: 'Music', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Open Album 01' })).toBeVisible();
   expect(requested).toEqual([Array.from({ length: 15 }, (_, index) => index + 1)]);
-  await expect(page.getByRole('button', { name: 'STANDARD TOTAL $62.00' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'EST. VALUE $62.00' })).toBeVisible();
   await page.getByRole('button', { name: 'Next page' }).click();
   await expect(page.getByRole('button', { name: 'Open Album 16' })).toBeVisible();
   expect(requested[1]).toEqual(Array.from({ length: 15 }, (_, index) => index + 16));
