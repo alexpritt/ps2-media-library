@@ -16,7 +16,9 @@ collection without approval.
 - [x] Add owned-edition selection and hand-entered prices to owned and wish-list editing; show the owned copy's value and use it in totals.
 - [x] Add official eBay API pricing, Discogs suggestions, and per-source price history with a filterable chart.
 - [x] Add barcode matching, out-of-date refresh, provider status, listing exclusions, wish-list targets, collection value chart, CSV export, pasted sold prices and one-year price cleanup.
-- [ ] Before deploying this pricing change, back up the database (`backend/backup_database.py`; the weekly workflow is not enabled): migrations 16–18 add `owned_edition`, price history and value snapshots, and an older backend will refuse the migrated database. Deploy the backend before the frontend.
+- [x] Back up the database and deploy the pricing change (December 30): backend on Fly.io, then frontend. Migrations 16–18 are applied, so rolling back to an older backend also requires restoring the pre-deploy backup.
+- [ ] Remove `/data/backup-pre-deploy.db` from the Fly.io volume once the release has proven itself.
+- [ ] The Availability workflow's frontend check gets HTTP 403 from Cloudflare on GitHub runners (the site returns 200 elsewhere); allow the check or change it.
 - [ ] Create eBay production keys once the developer account is approved and set `EBAY_CLIENT_ID` / `EBAY_CLIENT_SECRET` on Fly.io; request Marketplace Insights access for sold prices. Verify live results, which are so far tested only against mocked responses.
 - [ ] After deploying, verify Discogs edition estimates and price suggestions against a few known pressings.
 - [x] Make album Fetch Tools use a selected pressing for owned and wish-list items, guard unselected edition artwork/dates, and surface successful partial-provider status notes.
